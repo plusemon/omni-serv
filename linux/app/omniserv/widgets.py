@@ -36,6 +36,7 @@ class PagedList(Gtk.Box):
         on_page_size_changed: Callable[[int], None] | None = None,
         scroll: bool = True,
         extra_action: Gtk.Widget | None = None,
+        hide_size_threshold: int | None = None,
     ) -> None:
         super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         self._make_row = make_row
@@ -43,6 +44,8 @@ class PagedList(Gtk.Box):
         self._empty_text = empty_text
         self._on_size = on_page_size_changed
         self._scroll = scroll
+        # When the whole list fits on one page, "Show N" is just control noise.
+        self._hide_size_threshold = hide_size_threshold
         self._all: list = []
         self._page = 0
 
@@ -63,7 +66,8 @@ class PagedList(Gtk.Box):
             right_box.append(extra_action)
             right_box.append(Gtk.Separator(orientation=Gtk.Orientation.VERTICAL, margin_start=4, margin_end=4))
 
-        right_box.append(Gtk.Label(label="Show", css_classes=["dim-label"]))
+        self.size_lbl = Gtk.Label(label="Show", css_classes=["dim-label"])
+        right_box.append(self.size_lbl)
         self.size_dd = Gtk.DropDown.new_from_strings(PAGE_SIZES)
         try:
             self.size_dd.set_selected(PAGE_SIZES.index(str(page_size)))
@@ -154,6 +158,11 @@ class PagedList(Gtk.Box):
         self._page = max(0, min(self._page, pages - 1))
         start = self._page * size
         page_items = items[start : start + size]
+
+        if self._hide_size_threshold is not None:
+            show_size = len(self._all) >= self._hide_size_threshold
+            self.size_lbl.set_visible(show_size)
+            self.size_dd.set_visible(show_size)
 
         child = self.listbox.get_first_child()
         while child:

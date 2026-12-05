@@ -132,6 +132,34 @@ def is_tool(name: str) -> bool:
     return name in TOOL_NAMES
 
 
+# The engine reports tls/node/python services as "running" as soon as they are installed
+# (they are ready-to-use tools, not daemons). Counting those alongside nginx/ PHP / DB /
+# cache is what made the header claim "6 services running" while the cards showed fewer.
+# Keep one definition of what counts as a running service for the whole GUI.
+_NON_DAEMON_ROLES = {"tls", "node", "python"}
+
+
+def is_daemon(s: dict) -> bool:
+    return s.get("role") not in _NON_DAEMON_ROLES
+
+
+def running_daemons(services: list[dict]) -> int:
+    return sum(1 for s in services if s.get("running") and is_daemon(s))
+
+
+def is_user_site(s: dict) -> bool:
+    """Web tools are vhosts too, but belong under Web tools — never in website counts."""
+    return not s.get("tool") and not is_tool(s.get("name", ""))
+
+
+def user_sites(sites: list[dict]) -> list[dict]:
+    return [s for s in (sites or []) if is_user_site(s)]
+
+
+def user_site_count(data: dict) -> int:
+    return len(user_sites(data.get("sites", [])))
+
+
 def site_match(s: dict, q: str) -> bool:
     q = q.lower()
     return q in s["name"].lower() or q in s.get("php", "").lower()
@@ -786,7 +814,10 @@ def build_site_row(win, s: dict) -> Adw.ActionRow:
     row = Adw.ActionRow(title=s.get("domain", s.get("name")), subtitle=subtitle)
     row.set_activatable(True)
     row.connect("activated", lambda *_: SiteConfigDialog(win, s).present())
-    row.add_prefix(status_dot(s.get("enabled", True)))
+    enabled = s.get("enabled", True)
+    dot = status_dot(enabled)
+    dot.set_tooltip_text("Site enabled" if enabled else "Site disabled")
+    row.add_prefix(dot)
 
     box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER)
 
@@ -809,9 +840,11 @@ def build_site_row(win, s: dict) -> Adw.ActionRow:
     actions_group = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2, margin_start=4)
 
     # 1. Open in Browser
-    openb = Gtk.Button(icon_name="web-browser-symbolic", tooltip_text="Open in browser",
+    site_url = f"{scheme}://{s.get('domain', s.get('name', ''))}"
+    openb = Gtk.Button(icon_name="web-browser-symbolic",
+                       tooltip_text=f"Open {site_url} in browser",
                        css_classes=["bh-quick-btn", "flat"])
-    openb.connect("clicked", lambda *_: _open(f"{scheme}://{s['domain']}"))
+    openb.connect("clicked", lambda *_: _open(site_url))
     actions_group.append(openb)
 
     # 2. Open in Text Editor

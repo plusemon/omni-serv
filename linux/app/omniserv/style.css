@@ -229,6 +229,18 @@ entry:focus-within {
   color: #ffffff;
 }
 
+/* "Manage" on the headline service cards reads as a link, not body text. */
+.bh-manage-link {
+  color: #2563eb;
+  font-weight: 600;
+  border-radius: 6px;
+  background: transparent;
+}
+.bh-manage-link:hover {
+  background: rgba(37, 99, 235, 0.14);
+  color: #60a5fa;
+}
+
 /* ── Activity Console Dock ── */
 .bh-console-dock {
   background-color: #0d0f12;
@@ -239,6 +251,18 @@ entry:focus-within {
   background-color: #14171b;
   border-bottom: 1px solid rgba(255, 255, 255, 0.06);
   padding: 8px 14px;
+  color: #9ca3af;
+}
+.bh-console-icon,
+.bh-console-header .bh-quick-btn {
+  color: #9ca3af;
+}
+.bh-console-title {
+  color: #e5e7eb;
+  font-weight: 600;
+}
+.bh-console-header .bh-quick-btn:hover {
+  color: #e5e7eb;
 }
 .bh-console-body {
   background-color: #0d0f12;
@@ -319,6 +343,14 @@ headerbar .bh-button-group button {
   background-color: rgba(255, 255, 255, 0.06);
   border: 1px solid rgba(255, 255, 255, 0.08);
   color: #9aa0a6;
+}
+/* Symbolic icons do not reliably inherit the box colour from libadwaita themes;
+   set it explicitly so the pale CPU tile no longer shows a faint white stroke. */
+.bh-metric-icon-box image {
+  color: inherit;
+}
+.bh-metric-icon-box.cpu image {
+  color: #60a5fa;
 }
 .bh-metric-icon-box.web {
   background-color: rgba(13, 110, 253, 0.12);

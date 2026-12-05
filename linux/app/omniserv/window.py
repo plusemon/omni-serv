@@ -17,6 +17,7 @@ from . import __version__  # noqa: E402
 from . import dialogs as D  # noqa: E402
 from . import pages as P  # noqa: E402
 from . import prefs  # noqa: E402
+from .pages._shared import running_daemons, user_site_count  # noqa: E402
 
 GUI_CFG = prefs.GUI_CFG
 
@@ -97,15 +98,17 @@ class MainWindow(Adw.ApplicationWindow):
         self.sidebar_toggle.connect("toggled",
                                     lambda b: self.split.set_show_sidebar(b.get_active()))
         self.content_header.pack_start(self.sidebar_toggle)
-        self.content_title = Adw.WindowTitle(title="OmniServ", subtitle="")
-        self.content_header.set_title_widget(self.content_title)
+        # No WindowTitle here: every pane draws its own title/subtitle at the top of the
+        # content. Repeating them in the header bar just wasted vertical space.
 
         # Top bar quick search + refresh
         search_btn = Gtk.Button(icon_name="system-search-symbolic", tooltip_text="Quick search (Ctrl+K)")
         search_btn.connect("clicked", lambda *_: self._on_search_action())
         self.content_header.pack_end(search_btn)
 
-        refresh_btn = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text="Refresh")
+        # Labelled so it can't be confused with the group's restart-all icon.
+        refresh_btn = Gtk.Button(tooltip_text="Refresh state now", valign=Gtk.Align.CENTER)
+        refresh_btn.set_child(Adw.ButtonContent(icon_name="view-refresh-symbolic", label="Refresh"))
         refresh_btn.connect("clicked", lambda *_: self.refresh())
         self.content_header.pack_end(refresh_btn)
 
@@ -126,19 +129,27 @@ class MainWindow(Adw.ApplicationWindow):
         )
         self.stop_all_btn = Gtk.Button(
             icon_name="media-playback-stop-symbolic",
-            tooltip_text="Stop all running services",
+            tooltip_text="Stop ALL running services",
         )
         self.stop_all_btn.connect(
             "clicked",
-            lambda *_: self.run_verb(["stop", "all"], "Stopping all services…"),
+            lambda *_: self.confirm(
+                "Stop all services?",
+                "This stops every running service — web server, PHP, database, cache and mail.",
+                lambda: self.run_verb(["stop", "all"], "Stopping all services…"),
+            ),
         )
         self.restart_all_btn = Gtk.Button(
             icon_name="view-refresh-symbolic",
-            tooltip_text="Restart all running services",
+            tooltip_text="Restart ALL running services",
         )
         self.restart_all_btn.connect(
             "clicked",
-            lambda *_: self.run_verb(["restart", "all"], "Restarting all services…"),
+            lambda *_: self.confirm(
+                "Restart all services?",
+                "This restarts every running service at once. Active sites will briefly go offline.",
+                lambda: self.run_verb(["restart", "all"], "Restarting all services…"),
+            ),
         )
         for b in (self.start_all_btn, self.stop_all_btn, self.restart_all_btn):
             self.header_btn_group.append(b)
@@ -193,65 +204,44 @@ class MainWindow(Adw.ApplicationWindow):
             other.unselect_all()
         key = row.nav_key
         self.stack.set_visible_child_name(key)
-        self._update_header_title(key, self.last_data)
         page = self.pages[key]
         if hasattr(page, "refresh") and self.last_data:
             page.refresh(self.last_data)
 
-    def _update_header_title(self, key: str, data: dict) -> None:
-        label = next((l for k, l, _i, _c in NAV if k == key), key.title())
-        services = data.get("services", [])
-        cfg = data.get("config", {})
-        running_count = sum(1 for s in services if s.get("running"))
-        installed_count = sum(1 for s in services if s.get("installed"))
-
-        if key == "dashboard":
-            sub = f"{running_count} active services · {len(data.get('sites', []))} sites"
-        elif key == "services":
-            def_php = cfg.get("default_php", "8.5")
-            def_web = cfg.get("default_web", "nginx")
-            sub = f"{running_count} of {installed_count} active · Defaults: {def_php}, {def_web}"
-        elif key == "sites":
-            sub = f"{len(data.get('sites', []))} virtual hosts · *.test"
-        elif key == "databases":
-            sub = f"{len(data.get('databases', []))} databases · MariaDB / MySQL"
-        elif key == "node":
-            sub = "Node.js applications & runtime"
-        elif key == "python":
-            sub = "Python applications & virtualenvs"
-        elif key == "logs":
-            sub = "Live service logs & diagnostics"
-        elif key == "settings":
-            sub = f"OmniServ v{self.app_version}"
+    def show_services(self, category: str = "all") -> None:
+        """Jump to the Services pane (optionally preselecting a category filter)."""
+        row = self._nav_rows.get("services")
+        if row:
+            self.sidebar_list.select_row(row)
         else:
-            sub = ""
-
-        self.content_title.set_title(label)
-        self.content_title.set_subtitle(sub)
+            self.stack.set_visible_child_name("services")
+        page = self.pages.get("services")
+        btn = getattr(page, "_cat_buttons", {}).get(category)
+        if btn and not btn.get_active():
+            btn.set_active(True)
+        if page and hasattr(page, "refresh") and self.last_data:
+            page.refresh(self.last_data)
 
     def _update_stack_controls(self, data: dict) -> None:
         services = data.get("services", [])
-        daemons = {"nginx", "httpd", "mariadb", "postgresql@16", "redis", "memcached", "mailpit"}
+        daemons = {"nginx", "httpd", "mariadb", "postgresql@16", "postgresql@17",
+                   "redis", "memcached", "mailpit"}
         any_running = any(s.get("running") for s in services)
         to_start = any(
             s["key"] in daemons and s["installed"] and s.get("enabled") and not s.get("running")
             for s in services
         )
+        # Master controls stay neutral: suggested-action is reserved for genuinely primary
+        # actions (Add Site), and colour here made Play look like an active toggle.
         self.start_all_btn.set_sensitive(to_start)
         self.stop_all_btn.set_sensitive(any_running)
         self.restart_all_btn.set_sensitive(any_running)
 
-        for b in (self.start_all_btn, self.stop_all_btn):
-            b.remove_css_class("suggested-action")
-        if to_start:
-            self.start_all_btn.add_css_class("suggested-action")
-        elif any_running:
-            self.stop_all_btn.add_css_class("suggested-action")
-
-        # Update sidebar live badges
+        # Update sidebar live badges (same definitions the dashboard/subtitles use)
+        running_count = running_daemons(services)
         if "services" in self._nav_rows:
             s_badge = self._nav_rows["services"].badge
-            if running_count := sum(1 for s in services if s.get("running")):
+            if running_count:
                 s_badge.set_label(str(running_count))
                 s_badge.set_visible(True)
             else:
@@ -259,7 +249,7 @@ class MainWindow(Adw.ApplicationWindow):
 
         if "sites" in self._nav_rows:
             st_badge = self._nav_rows["sites"].badge
-            if sites_count := len(data.get("sites", [])):
+            if sites_count := user_site_count(data):
                 st_badge.set_label(str(sites_count))
                 st_badge.set_visible(True)
             else:
@@ -296,9 +286,6 @@ class MainWindow(Adw.ApplicationWindow):
         if data:
             self.last_data = data
             self._update_stack_controls(data)
-            key = self.stack.get_visible_child_name()
-            if key:
-                self._update_header_title(key, data)
             if not self._did_autostart:
                 self._did_autostart = True
                 if data.get("config", {}).get("autostart"):

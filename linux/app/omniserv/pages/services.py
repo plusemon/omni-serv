@@ -12,7 +12,7 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, GLib, Gtk, Pango  # noqa: E402
 
 from ..widgets import pill, status_dot
-from ._shared import CardGrid, _open_text_editor, clean_version
+from ._shared import CardGrid, _open_text_editor, clean_version, is_daemon, running_daemons
 
 SERVICE_GROUPS_DEF = [
     ("PHP Versions", "php"),
@@ -165,6 +165,8 @@ class ServicesPage(Gtk.Box):
         )
         icon_img = Gtk.Image.new_from_icon_name(icon_name)
         icon_img.set_pixel_size(18)
+        icon_img.set_halign(Gtk.Align.CENTER)
+        icon_img.set_valign(Gtk.Align.CENTER)
         icon_box.append(icon_img)
         top.append(icon_box)
 
@@ -246,7 +248,7 @@ class ServicesPage(Gtk.Box):
         st = self._current_status
         if st == "installed" and not s.get("installed"):
             return False
-        elif st == "running" and not s.get("running"):
+        elif st == "running" and not (s.get("running") and is_daemon(s)):
             return False
 
         # Category filter
@@ -297,7 +299,7 @@ class ServicesPage(Gtk.Box):
 
     def _update_metrics(self, services: list[dict], cfg: dict) -> None:
         installed_count = sum(1 for s in services if s.get("installed"))
-        running_count = sum(1 for s in services if s.get("running"))
+        running_count = running_daemons(services)
         total_count = len(services)
 
         def_php = cfg.get("default_php", "php@8.5")
@@ -358,7 +360,7 @@ class ServicesPage(Gtk.Box):
 
     def _update_filter_counts(self, services: list[dict]) -> None:
         inst_cnt = sum(1 for s in services if s.get("installed"))
-        run_cnt = sum(1 for s in services if s.get("running"))
+        run_cnt = running_daemons(services)
         tot_cnt = len(services)
 
         self.status_installed_btn.set_label(f"Installed ({inst_cnt})")

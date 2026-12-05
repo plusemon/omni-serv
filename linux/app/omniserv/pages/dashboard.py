@@ -20,8 +20,10 @@ from ._shared import (
     _set_badge,
     _set_dot,
     build_site_row,
-    is_tool,
+    running_daemons,
     site_match,
+    user_site_count,
+    user_sites,
 )
 
 
@@ -38,6 +40,7 @@ class DashboardPage(Gtk.Box):
         self.cpu_hist: deque = deque(maxlen=40)
         self.net_hist: deque = deque(maxlen=40)
         self._loading_tools = False
+        self._loading_cards = False
         self._last_log_len = 0
 
         scroller = Gtk.ScrolledWindow(vexpand=True, hexpand=True)
@@ -61,17 +64,12 @@ class DashboardPage(Gtk.Box):
         head.append(tb)
         body.append(head)
 
-        # Aliases to global HeaderBar master controls
-        self.start_btn = self.win.start_all_btn
-        self.stop_btn = self.win.stop_all_btn
-        self.restart_btn = self.win.restart_all_btn
-
         # ── 1 & 2. 8 cards in ONE responsive grid: Web/PHP/DB/Cache + CPU/Mem/Storage/Net ──
         cards = CardGrid()
-        self.c_web = self._status_card("Web Server", "web-browser-symbolic", "web")
-        self.c_php = self._status_card("PHP", "application-x-addon-symbolic", "php")
-        self.c_db = self._status_card("Database", "drive-harddisk-symbolic", "db")
-        self.c_cache = self._status_card("Cache", "emblem-system-symbolic", "stack")
+        self.c_web = self._status_card("Web Server", "web-browser-symbolic", "web", "web")
+        self.c_php = self._status_card("PHP", "application-x-addon-symbolic", "php", "php")
+        self.c_db = self._status_card("Database", "drive-harddisk-symbolic", "db", "db")
+        self.c_cache = self._status_card("Cache", "emblem-system-symbolic", "stack", "cache")
         self.cpu_card = self._cpu_card()
         self.mem = self._bar_card("Memory", "media-flash-symbolic", "web")
         self.disk = self._bar_card("Storage", "drive-harddisk-symbolic", "db")
@@ -81,20 +79,24 @@ class DashboardPage(Gtk.Box):
             cards.add_card(c)
         body.append(cards)
 
-        # ── 3. Websites panel with + New Site action ──
-        self.web_header = Gtk.Label(label="Websites", xalign=0, css_classes=["title-4"])
-        body.append(self.web_header)
-
-        new_site_btn = Gtk.Button(label="New Site", icon_name="list-add-symbolic",
-                                  css_classes=["suggested-action"], valign=Gtk.Align.CENTER)
-        new_site_btn.connect("clicked", lambda *_: self.win.add_site_dialog())
+        # ── 3. Websites panel — primary Add Site action sits beside the heading ──
+        web_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12, valign=Gtk.Align.CENTER)
+        self.web_header = Gtk.Label(label="Websites", xalign=0, hexpand=True, css_classes=["title-4"])
+        web_hdr.append(self.web_header)
+        add_site_btn = Gtk.Button(css_classes=["suggested-action"], valign=Gtk.Align.CENTER)
+        # GTK4 buttons with both label+icon_name show only the icon; Adw.ButtonContent
+        # is needed for the labelled primary action.
+        add_site_btn.set_child(Adw.ButtonContent(icon_name="list-add-symbolic", label="Add Site"))
+        add_site_btn.connect("clicked", lambda *_: self.win.add_site_dialog())
+        web_hdr.append(add_site_btn)
+        body.append(web_hdr)
 
         self.site_list = PagedList(lambda s: build_site_row(self.win, s), site_match,
                                    page_size=self.win.cfg_int("dashboard_page_size", 5),
-                                   empty_text="No sites yet — add one with the '+ New Site' button.",
+                                   empty_text="No sites yet — add one with the 'Add Site' button.",
                                    on_page_size_changed=lambda n: self.win.set_cfg("dashboard_page_size", n),
                                    scroll=False,
-                                   extra_action=new_site_btn)
+                                   hide_size_threshold=15)
         body.append(self.site_list)
 
         # ── 4. Web tools ──
@@ -111,7 +113,7 @@ class DashboardPage(Gtk.Box):
         self._build_activity_console(body)
 
     # ── card builders ──
-    def _status_card(self, title: str, icon_name: str = "", icon_class: str = "") -> dict:
+    def _status_card(self, title: str, icon_name: str = "", icon_class: str = "", role: str = "") -> dict:
         card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, css_classes=["card", "bh-metric"])
         top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, valign=Gtk.Align.CENTER)
         if icon_name:
@@ -121,6 +123,8 @@ class DashboardPage(Gtk.Box):
             )
             icon_img = Gtk.Image.new_from_icon_name(icon_name)
             icon_img.set_pixel_size(18)
+            icon_img.set_halign(Gtk.Align.CENTER)
+            icon_img.set_valign(Gtk.Align.CENTER)
             icon_box.append(icon_img)
             top.append(icon_box)
         top.append(Gtk.Label(label=title, xalign=0, hexpand=True, css_classes=["bh-metric-cap", "dim-label"]))
@@ -133,14 +137,36 @@ class DashboardPage(Gtk.Box):
         sub = Gtk.Label(label="", xalign=0, css_classes=["dim-label", "caption"], wrap=True)
         card.append(val)
         card.append(sub)
-        return {"card": card, "val": val, "sub": sub, "badge": badge}
+
+        # Quick start/stop + a shortcut into the full Services list. Web tools already
+        # have switches; the four headline service cards should be just as actionable.
+        sw = None
+        manage = None
+        if role:
+            footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, valign=Gtk.Align.CENTER)
+            sw = Gtk.Switch(valign=Gtk.Align.CENTER)
+            sw.connect("notify::active", lambda s, _p, r=role: self._service_toggled(r, s.get_active()))
+            footer.append(sw)
+            footer.append(Gtk.Label(label="", hexpand=True))
+            manage = Gtk.Button(label="Manage ›", valign=Gtk.Align.CENTER,
+                                css_classes=["flat", "bh-quick-btn", "bh-manage-link"],
+                                tooltip_text=f"Open {title.lower()} management in Services")
+            manage.connect("clicked", lambda *_, r=role: self.win.show_services(r))
+            footer.append(manage)
+            card.append(footer)
+        return {"card": card, "val": val, "sub": sub, "badge": badge,
+                "switch": sw, "manage": manage}
 
     def _cpu_card(self) -> dict:
         card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, css_classes=["card", "bh-metric"])
         top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, valign=Gtk.Align.CENTER)
         icon_box = Gtk.Box(css_classes=["bh-metric-icon-box", "cpu"], valign=Gtk.Align.CENTER)
-        icon_img = Gtk.Image.new_from_icon_name("utilities-system-monitor-symbolic")
+        # utilities-system-monitor-symbolic isn't in Adwaita's icon theme on Fedora, so
+        # the badge rendered a faint fallback. computer-symbolic is present and bolder.
+        icon_img = Gtk.Image.new_from_icon_name("computer-symbolic")
         icon_img.set_pixel_size(18)
+        icon_img.set_halign(Gtk.Align.CENTER)
+        icon_img.set_valign(Gtk.Align.CENTER)
         icon_box.append(icon_img)
         top.append(icon_box)
         top.append(Gtk.Label(label="CPU", xalign=0, hexpand=True, css_classes=["bh-metric-cap", "dim-label"]))
@@ -166,6 +192,8 @@ class DashboardPage(Gtk.Box):
             )
             icon_img = Gtk.Image.new_from_icon_name(icon_name)
             icon_img.set_pixel_size(18)
+            icon_img.set_halign(Gtk.Align.CENTER)
+            icon_img.set_valign(Gtk.Align.CENTER)
             icon_box.append(icon_img)
             top.append(icon_box)
         top.append(Gtk.Label(label=title, xalign=0, hexpand=True, css_classes=["bh-metric-cap", "dim-label"]))
@@ -187,6 +215,8 @@ class DashboardPage(Gtk.Box):
         icon_box = Gtk.Box(css_classes=["bh-metric-icon-box", "net"], valign=Gtk.Align.CENTER)
         icon_img = Gtk.Image.new_from_icon_name("network-wireless-symbolic")
         icon_img.set_pixel_size(18)
+        icon_img.set_halign(Gtk.Align.CENTER)
+        icon_img.set_valign(Gtk.Align.CENTER)
         icon_box.append(icon_img)
         top.append(icon_box)
         top.append(Gtk.Label(label="Network", xalign=0, hexpand=True, css_classes=["bh-metric-cap", "dim-label"]))
@@ -230,9 +260,11 @@ class DashboardPage(Gtk.Box):
 
         # Console Header Bar
         hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, css_classes=["bh-console-header"])
-        hdr.append(Gtk.Image.new_from_icon_name("utilities-terminal-symbolic"))
-        hdr.append(Gtk.Label(label="Activity Console", css_classes=["heading"]))
-        hdr.append(status_dot(True))
+        console_icon = Gtk.Image.new_from_icon_name("utilities-terminal-symbolic")
+        console_icon.add_css_class("bh-console-icon")
+        hdr.append(console_icon)
+        hdr.append(Gtk.Label(label="Activity Console", css_classes=["heading", "bh-console-title"]))
+        hdr.append(status_dot(True))  # green — contrast rules below target only the tagged elements
         self.log_count_pill = pill("0 events", "bh-pill-off")
         hdr.append(self.log_count_pill)
         hdr.append(Gtk.Box(hexpand=True))
@@ -380,7 +412,10 @@ class DashboardPage(Gtk.Box):
         if t["url"]:
             _open(t["url"])
 
-    def _set_tool(self, t, sites_all, name):
+    def _set_tool(self, t, sites_all, name, daemon_running: bool | None = None):
+        """daemon_running=None means a vhost-only tool (phpMyAdmin/Adminer) that is
+        *served by* nginx/PHP — label it Active so "Running" stays reserved for daemons.
+        Mailpit has a real daemon, so its pill mirrors that daemon's state."""
         site = next((s for s in sites_all if s["name"].lower() == name), None)
         active = bool(site and site.get("enabled", True))
         t["switch"].set_active(active)
@@ -389,14 +424,78 @@ class DashboardPage(Gtk.Box):
             t["open"].add_css_class("suggested-action")
             secure = bool(site and site.get("secure"))
             url = (("https://" if secure else "http://") + site["domain"]) if site else ""
-            _set_badge(t["badge"], "● Running", "bh-pill-on")
-            t["sub"].set_label(f"Active · {site['domain']}")
+            if daemon_running is None:
+                _set_badge(t["badge"], "● Active", "bh-pill-on")
+            elif daemon_running:
+                _set_badge(t["badge"], "● Running", "bh-pill-on")
+            else:
+                _set_badge(t["badge"], "● Stopped", "bh-pill-off")
+                t["sub"].set_label(f"Daemon stopped · {site['domain']}")
+            if daemon_running is not False:
+                t["sub"].set_label(f"Active · {site['domain']}")
             t["url"] = url
         else:
             t["open"].remove_css_class("suggested-action")
             _set_badge(t["badge"], "● Stopped", "bh-pill-off")
             t["sub"].set_label("Not active")
             t["url"] = ""
+
+    # ── quick service controls ──
+    # Each headline card represents a role that can contain several installed engines.
+    # Pick one deterministic target so the switch always says exactly what it will do.
+    _SERVICE_PRIORITY = {
+        "web": ["nginx", "httpd", "openlitespeed"],
+        "db": ["mariadb", "mysql", "postgresql@17", "postgresql@16", "postgresql"],
+        "cache": ["redis", "memcached"],
+    }
+
+    def _service_rank(self, s: dict, cfg: dict) -> tuple:
+        role = s["role"]
+        if role == "php":
+            default = "php@" + str(cfg.get("default_php", "")).replace("php@", "")
+            return (0 if s["key"] == default else 1, s["key"])
+        priority = self._SERVICE_PRIORITY.get(role, [])
+        return (0 if s["key"] in priority else 1,
+                priority.index(s["key"]) if s["key"] in priority else len(priority),
+                s["key"])
+
+    def _pick_service_key(self, services: list[dict], cfg: dict, role: str, turn_on: bool) -> str:
+        candidates = [s for s in services if s["role"] == role and s["installed"]]
+        if not candidates:
+            return ""
+        if turn_on:
+            candidates.sort(key=lambda s: (s.get("running"), not s.get("enabled", False),
+                                            self._service_rank(s, cfg)))
+        else:
+            candidates.sort(key=lambda s: (not s.get("running"), self._service_rank(s, cfg)))
+        return candidates[0]["key"]
+
+    def _set_service_card(self, card: dict, services: list[dict], cfg: dict, role: str, title: str) -> None:
+        sw = card.get("switch")
+        if not sw:
+            return
+        installed = [s for s in services if s["role"] == role and s["installed"]]
+        running = any(s.get("running") for s in installed)
+        self._loading_cards = True
+        sw.set_active(running)
+        self._loading_cards = False
+        sw.set_sensitive(bool(installed))
+        target = self._pick_service_key(services, cfg, role, not running)
+        if target:
+            sw.set_tooltip_text(f"{'Stop' if running else 'Start'} {target}")
+        else:
+            sw.set_tooltip_text(f"No {title.lower()} service installed — use Manage to install one")
+
+    def _service_toggled(self, role: str, on: bool) -> None:
+        if self._loading_cards:
+            return
+        data = self.win.last_data or {}
+        key = self._pick_service_key(data.get("services", []), data.get("config", {}), role, on)
+        if not key:
+            self.win.toast(f"No {role} service available to {'start' if on else 'stop'}")
+            return
+        self.win.run_verb(["start" if on else "stop", key],
+                          f"{'Starting' if on else 'Stopping'} {key}…")
 
     # ── refresh ──
     def refresh(self, data: dict) -> None:
@@ -406,7 +505,7 @@ class DashboardPage(Gtk.Box):
 
         php_vers = sorted([s["key"][4:] for s in services
                            if s["role"] == "php" and s["key"].startswith("php@") and s["installed"]], reverse=True)
-        sites = sorted([s for s in all_sites if not is_tool(s["name"])], key=lambda s: s["name"])
+        sites = sorted(user_sites(all_sites), key=lambda s: s["name"])
 
         nginx, apache = run("nginx"), run("httpd")
         web = "nginx + apache" if (nginx and apache) else "nginx" if nginx else "apache" if apache else "nginx"
@@ -414,7 +513,8 @@ class DashboardPage(Gtk.Box):
         self._fill(self.c_php, ", ".join(php_vers) if php_vers else "not installed",
                    f"{len(php_vers)} installed", any(s["role"] == "php" and s.get("running") for s in services),
                    missing=not php_vers)
-        maria, my, pg = run("mariadb"), run("mysql"), run("postgresql@16") or run("postgresql")
+        maria, my = run("mariadb"), run("mysql")
+        pg = run("postgresql@17") or run("postgresql@16") or run("postgresql")
         dbrun = maria or my or pg
         self._fill(self.c_db, "MariaDB" if maria else "MySQL" if my else "PostgreSQL" if pg else "MySQL / MariaDB",
                    "running" if dbrun else "stopped", dbrun)
@@ -422,7 +522,15 @@ class DashboardPage(Gtk.Box):
         self._fill(self.c_cache, "Redis · Memcached",
                    f"redis {'on' if redis else 'off'}, memcached {'on' if memc else 'off'}", redis or memc)
 
-        self.subtitle.set_label(f"{sum(1 for s in services if s.get('running'))} services running · {len(sites)} sites")
+        self.subtitle.set_label(f"{running_daemons(services)} services running · {user_site_count(data)} sites")
+
+        # Keep the switch state/tooltip in sync with the live snapshot (guarded so the
+        # notify::active handler doesn't fire a start/stop while we are just refreshing).
+        cfg = data.get("config", {})
+        self._set_service_card(self.c_web, services, cfg, "web", "Web server")
+        self._set_service_card(self.c_php, services, cfg, "php", "PHP")
+        self._set_service_card(self.c_db, services, cfg, "db", "Database")
+        self._set_service_card(self.c_cache, services, cfg, "cache", "Cache")
 
         # CPU
         cpu = self.cpu.percent()
@@ -453,28 +561,16 @@ class DashboardPage(Gtk.Box):
         if _HAVE_CAIRO:
             self.net_spark.queue_draw()
 
-        # Master Controls
-        daemons = {"nginx", "httpd", "mariadb", "postgresql@16", "redis", "memcached", "mailpit"}
-        any_running = any(s.get("running") for s in services)
-        to_start = any(s["key"] in daemons and s["installed"] and s.get("enabled") and not s.get("running")
-                       for s in services)
-        self.start_btn.set_sensitive(to_start)
-        self.stop_btn.set_sensitive(any_running)
-        self.restart_btn.set_sensitive(any_running)
-        for b in (self.start_btn, self.stop_btn):
-            b.remove_css_class("suggested-action")
-        if to_start:
-            self.start_btn.add_css_class("suggested-action")
-        elif any_running:
-            self.stop_btn.add_css_class("suggested-action")
-
+        # Master-control sensitivity/styling is handled centrally in
+        # MainWindow._update_stack_controls — no duplicate state here.
         self.web_header.set_label(f"Websites ({len(sites)})")
         self.site_list.set_items(sites)
 
         self._loading_tools = True
         self._set_tool(self.t_pma, all_sites, "phpmyadmin")
         self._set_tool(self.t_adm, all_sites, "adminer")
-        self._set_tool(self.t_mail, all_sites, "mailpit")
+        self._set_tool(self.t_mail, all_sites, "mailpit",
+                       daemon_running=any(s["key"] == "mailpit" and s.get("running") for s in services))
         self._loading_tools = False
 
         # Activity Console update with syntax colors

@@ -137,6 +137,16 @@ searchentry, entry {
   border-color: rgba(255, 255, 255, 0.08);
   color: #9aa0a6;
 }
+/* Console header — keep the icon/actions legible against the near-black dock. */
+.bh-console-header { color: #9ca3af; }
+.bh-console-icon, .bh-console-header .bh-quick-btn { color: #9ca3af; }
+.bh-console-title { color: #e5e7eb; font-weight: 600; }
+.bh-console-header .bh-quick-btn:hover { color: #e5e7eb; }
+/* Explicit icon colours (libadwaita does not always inherit the box colour). */
+.bh-metric-icon-box image { color: inherit; }
+.bh-metric-icon-box.cpu image { color: #60a5fa; }
+.bh-manage-link { color: #60a5fa; font-weight: 600; }
+.bh-manage-link:hover { color: #93c5fd; background-color: rgba(37, 99, 235, 0.16); }
 """
 
 LIGHT_THEME_CSS = """
@@ -311,6 +321,16 @@ headerbar .bh-button-group {
   background: rgba(0, 0, 0, 0.06);
   color: #1f2328;
 }
+/* The console dock stays dark in light mode too (style.css hardcodes its surface,
+   and the log tags use light colours) — so its chrome must stay light here as well. */
+.bh-console-header { color: #9ca3af; }
+.bh-console-icon, .bh-console-header .bh-quick-btn { color: #9ca3af; }
+.bh-console-title { color: #e5e7eb; font-weight: 600; }
+.bh-console-header .bh-quick-btn:hover { color: #e5e7eb; }
+.bh-metric-icon-box image { color: inherit; }
+.bh-metric-icon-box.cpu image { color: #0969da; }
+.bh-manage-link { color: #2563eb; font-weight: 600; }
+.bh-manage-link:hover { color: #1d4ed8; background-color: rgba(37, 99, 235, 0.10); }
 """
 
 

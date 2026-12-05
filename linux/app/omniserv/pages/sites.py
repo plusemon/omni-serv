@@ -191,6 +191,8 @@ class SitesPage(Gtk.Box):
             )
             icon_img = Gtk.Image.new_from_icon_name(icon_name)
             icon_img.set_pixel_size(18)
+            icon_img.set_halign(Gtk.Align.CENTER)
+            icon_img.set_valign(Gtk.Align.CENTER)
             icon_box.append(icon_img)
             top.append(icon_box)
 
