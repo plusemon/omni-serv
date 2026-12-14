@@ -65,6 +65,56 @@ def choose(win, title: str, body: str, options: list[str], on_pick: Callable[[st
     dlg.present()
 
 
+def helper_fallback(win, output: str) -> None:
+    """Last resort when the sudoers helper can't be installed automatically: show the
+    engine's real error (not just a toast) and offer a terminal run that always works."""
+    err = _first_line(output) or "The privileged helper could not be installed."
+    dlg = Adw.MessageDialog(
+        transient_for=win,
+        heading="Couldn't enable password-less control",
+        body="OmniServ couldn't get administrator approval automatically. Run the one-time "
+             "command below in a terminal — it asks for your password and installs the same rule.",
+    )
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, margin_top=4)
+    box.set_size_request(520, -1)
+
+    err_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, css_classes=["card"])
+    err_lbl = Gtk.Label(label=err, wrap=True, selectable=True, xalign=0,
+                        css_classes=["bh-step-err"])
+    err_lbl.set_margin_top(10); err_lbl.set_margin_bottom(10)
+    err_lbl.set_margin_start(12); err_lbl.set_margin_end(12)
+    err_card.append(err_lbl)
+    box.append(err_card)
+
+    cmd = win.engine.manual_command(["helper", "install"])
+    row = Gtk.Box(spacing=6)
+    entry = Gtk.Entry(text=cmd, editable=False, hexpand=True)
+    entry.set_tooltip_text("Copy this command and run it in any terminal")
+    row.append(entry)
+    cp = Gtk.Button(icon_name="edit-copy-symbolic", tooltip_text="Copy command",
+                    valign=Gtk.Align.CENTER)
+    cp.connect("clicked", lambda *_: copy_text(win, cmd))
+    row.append(cp)
+    box.append(row)
+
+    dlg.set_extra_child(box)
+    dlg.add_response("close", "Close")
+    dlg.add_response("terminal", "Run in Terminal")
+    dlg.set_response_appearance("terminal", Adw.ResponseAppearance.SUGGESTED)
+    dlg.set_default_response("terminal")
+    dlg.set_close_response("close")
+
+    def on_response(d, r):
+        if r == "terminal":
+            if win.engine.launch_in_terminal(["helper", "install"]):
+                win.toast("Finish the command in the terminal — OmniServ re-checks automatically")
+            else:
+                win.toast("No terminal found — copy the command and run it manually")
+
+    dlg.connect("response", on_response)
+    dlg.present()
+
+
 def run_progress(win, args: list[str], title: str, working: str, ok_msg: str, refresh: bool = True) -> None:
     """Long verb (install/update/uninstall) with a VISIBLE modal progress dialog: an animated
     progress bar + status that stays up the whole time, then flips to '✓ done' / '✗ error' with a

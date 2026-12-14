@@ -409,7 +409,14 @@ class SettingsPage(Gtk.Box):
                 lambda: self.win.run_verb(["helper", "uninstall"], "Removing privileged helper…")
             )
         else:
-            self.win.run_verb(["helper", "install"], "Installing privileged helper…")
+            self.win.run_verb(["helper", "install"], "Installing privileged helper…",
+                              on_error=self._helper_install_failed)
+
+    def _helper_install_failed(self, _rc: int, out: str) -> None:
+        # A dismissed password dialog is a deliberate "no" — don't nag.
+        if "Cancelled" in out and "administrator approval" in out:
+            return
+        self.win.helper_fallback(out)
 
     # ── Group 4: Appearance and List Sizes ──
     def _build_appearance_sizes_group(self) -> None:

@@ -224,11 +224,12 @@ class MainWindow(Adw.ApplicationWindow):
 
     def _update_stack_controls(self, data: dict) -> None:
         services = data.get("services", [])
-        daemons = {"nginx", "httpd", "mariadb", "postgresql@16", "postgresql@17",
+        daemons = {"nginx", "httpd", "mariadb", "postgresql",
                    "redis", "memcached", "mailpit"}
         any_running = any(s.get("running") for s in services)
         to_start = any(
-            s["key"] in daemons and s["installed"] and s.get("enabled") and not s.get("running")
+            (s["key"] in daemons or s["key"].startswith("postgresql"))
+            and s["installed"] and s.get("enabled") and not s.get("running")
             for s in services
         )
         # Master controls stay neutral: suggested-action is reserved for genuinely primary
@@ -306,7 +307,8 @@ class MainWindow(Adw.ApplicationWindow):
         return False
 
     # ── verb runner ──
-    def run_verb(self, args, msg, refresh=True, then=None, env=None, force_root=False) -> None:
+    def run_verb(self, args, msg, refresh=True, then=None, env=None, force_root=False,
+                 on_error=None) -> None:
         if msg:
             self.toast(msg)
             self._applog(msg)
@@ -318,6 +320,11 @@ class MainWindow(Adw.ApplicationWindow):
                 err = D._first_line(out) or f"{' '.join(args)} failed"
                 self.toast(err)
                 self._applog(f"✗ {err}")
+                if on_error:
+                    try:
+                        on_error(rc, out)
+                    except Exception as e:  # noqa: BLE001
+                        print("run_verb on_error:", e)
             elif msg:
                 self.toast(msg.replace("…", " — done"))
                 self._applog(msg.replace("…", " — done"))
@@ -356,6 +363,9 @@ class MainWindow(Adw.ApplicationWindow):
 
     def choose(self, title, body, options, on_pick) -> None:
         D.choose(self, title, body, options, on_pick)
+
+    def helper_fallback(self, output: str) -> None:
+        D.helper_fallback(self, output)
 
     def add_site_dialog(self, default_type="wordpress") -> None:
         D.add_site_dialog(self, default_type=default_type)

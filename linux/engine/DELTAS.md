@@ -60,6 +60,12 @@ Linux replacement (Ubuntu owns `127.0.0.53:53` via **systemd-resolved**), easies
   (PolicyKit GUI prompt — the direct analog of `osascript … with administrator privileges`).
 - **`helper install`** already writes **`/etc/sudoers.d/omniserv`** (cross-platform!) — keep it for the
   password-less path; optionally add a PolicyKit `.policy` file too.
+- ⚠️ **sudo-rs compatibility (Ubuntu 26.04+):** sudo-rs rejects `Defaults:<user> !requiretty` as an
+  unknown setting, so `visudo -cf` fails and the whole rule is never installed (the GUI's Enable
+  button silently failed on linux-v1.0.12). Keep the rule minimal — `NOPASSWD:` needs no
+  `requiretty` override (it is off by default on both sudo implementations). The GUI also falls
+  back from pkexec to `sudo -A` (zenity/kdialog) and finally to a terminal command, because a
+  desktop without a polkit agent can't show pkexec's prompt at all.
 
 ## 5. BSD vs GNU userland — small but real
 

@@ -86,13 +86,85 @@ _bh_fix_ownership(){
 }
 trap _bh_fix_ownership EXIT
 
+# ── PostgreSQL version: resolved dynamically, never pinned ───────────────────
+# Distros ship exactly ONE postgresql-<major> per release (Ubuntu 24.04→16, 26.04→17,
+# 26.10→18; Fedora/RHEL: the unversioned postgresql-server likewise) and DROP old majors
+# from their archives — a pinned postgresql-16 simply stops existing (the Ubuntu 26.10
+# "PostgreSQL not installing" bug: apt has no postgresql-16 there, only postgresql-18).
+# A major pin buys nothing anyway: PG data dirs are major-locked (pg_upgrade), so the
+# version is forced by the distro regardless. Resolution order:
+#   1. highest INSTALLED server major
+#   2. highest apt CANDIDATE postgresql-<major>  (Debian/Ubuntu)
+#      dnf-available postgresql-server version  (Fedora family)
+#   3. the `postgresql` metapackage's Depends major (Debian/Ubuntu)
+# Cached in _PG_VER (seeded once below): services() runs inside $(...) subshells
+# constantly, and subshells inherit the seeded value. apt/dnf refresh clears the cache.
+_PG_VER=""
+_pg_resolved_version(){
+  [ -n "$_PG_VER" ] && { echo "$_PG_VER"; return; }
+  local v="" d cand best=""
+  if _is_fedora_family; then
+    if [ -x /usr/bin/postgres ]; then
+      v="$(/usr/bin/postgres --version 2>/dev/null | sed -nE 's/.*PostgreSQL\) ([0-9]+).*/\1/p' | head -1)"
+    fi
+    [ -z "$v" ] && v="$(rpm -q --queryformat '%{VERSION}' postgresql-server 2>/dev/null | grep -oE '^[0-9]+' | head -1)"
+    if [ -z "$v" ] && command -v dnf >/dev/null 2>&1; then
+      v="$(dnf repoquery --available -q --queryformat '%{version}' postgresql-server 2>/dev/null | grep -oE '^[0-9]+' | sort -nr | head -1)"
+    fi
+  else
+    for d in /usr/lib/postgresql/*/bin/postgres; do
+      [ -x "$d" ] || continue
+      cand="$(basename "$(dirname "$(dirname "$d")")")"
+      [[ "$cand" =~ ^[0-9]+$ ]] || continue
+      { [ -z "$best" ] || [ "$cand" -gt "$best" ]; } && best="$cand"
+    done
+    v="$best"
+    if [ -z "$v" ]; then
+      for cand in $(apt-cache search --names-only '^postgresql-[0-9]+$' 2>/dev/null | sed -E 's/^postgresql-([0-9]+).*/\1/' | sort -nr); do
+        local c; c="$(apt-cache policy "postgresql-$cand" 2>/dev/null | awk '/Candidate:/{print $2; exit}')"
+        { [ -n "$c" ] && [ "$c" != "(none)" ]; } && { v="$cand"; break; }
+      done
+    fi
+    [ -z "$v" ] && v="$(apt-cache show postgresql 2>/dev/null | grep -m1 '^Depends:' | grep -oE 'postgresql-[0-9]+' | grep -oE '[0-9]+$' | head -1)"
+  fi
+  _PG_VER="${v:-16}"
+  echo "$_PG_VER"
+}
+# Installed = any major's server binary (or the distro package), whatever the resolved
+# key says — so a pre-existing install (incl. via the `postgresql` metapackage) is
+# recognised even if the distro has since moved to a newer major.
+_pg_installed(){
+  local d
+  for d in /usr/lib/postgresql/*/bin/postgres /usr/bin/postgres /usr/pgsql-*/bin/postgres; do
+    [ -x "$d" ] && return 0
+  done
+  if _is_fedora_family; then
+    rpm -q postgresql-server >/dev/null 2>&1
+  else
+    dpkg-query -W -f='${Status}\n' 'postgresql-[0-9]*' postgresql 2>/dev/null | grep -q 'ok installed'
+  fi
+}
+
+# Debian/Fedora clusters use peer auth locally, but package install never creates a PG
+# role named after the OS user (macOS brew initdb does) — so every `psql -U $USER` db op
+# would fail with `role "<user>" does not exist`. Create it (superuser, like brew's
+# initdb; peer socket auth still scopes it to this OS account, no password set) while
+# install runs privileged. Caller disables the distro unit afterwards.
+_pg_bootstrap_role(){
+  local psql; psql="$(PG_BIN psql)"; [ -x "$psql" ] || return 0
+  systemctl is-active --quiet postgresql 2>/dev/null || $SUDO systemctl start postgresql >/dev/null 2>&1 || return 0
+  $SUDO runuser -u postgres -- "$psql" -tAc "SELECT 1 FROM pg_roles WHERE rolname='$USER_NAME'" 2>/dev/null | grep -q '^1$' && return 0
+  $SUDO runuser -u postgres -- "$psql" -c "CREATE ROLE \"$USER_NAME\" SUPERUSER LOGIN" >/dev/null 2>&1 || true
+}
+
 # ── Service registry ─────────────────────────────────────────────────────────
 # key | package | version-probe binary (path WITHOUT leading slash, so
 #       "$BREW_PREFIX/$probe" == "/usr/…") | role
 # Note: bare "php" key maps to configured default_php (e.g. 8.4 -> php@8.4).
 services() {
+  local pgver; pgver="$(_pg_resolved_version)"
   if _is_fedora_family; then
-    cat <<'EOF'
+    cat <<EOF
 php@8.6|php-fpm|usr/sbin/php-fpm8.6|php
 php@8.5|php-fpm|usr/sbin/php-fpm8.5|php
 php@8.4|php-fpm|usr/sbin/php-fpm8.4|php
@@ -106,7 +178,7 @@ httpd|httpd|usr/sbin/httpd|web
 openlitespeed|openlitespeed|usr/local/lsws/bin/lswsctrl|web
 mariadb|mariadb-server|usr/libexec/mariadbd|db
 mysql|community-mysql-server|usr/libexec/mysqld|db
-postgresql@16|postgresql-server|usr/bin/postgres|db
+postgresql@${pgver}|postgresql-server|usr/bin/postgres|db
 redis|redis|usr/bin/redis-server|cache
 memcached|memcached|usr/bin/memcached|cache
 dnsmasq|dnsmasq|usr/sbin/dnsmasq|dns
@@ -117,7 +189,7 @@ python|python3|usr/bin/python3|python
 composer|composer|usr/local/bin/composer|tool
 EOF
   else
-    cat <<'EOF'
+    cat <<EOF
 php@8.6|php8.6-fpm|usr/sbin/php-fpm8.6|php
 php@8.5|php8.5-fpm|usr/sbin/php-fpm8.5|php
 php@8.4|php8.4-fpm|usr/sbin/php-fpm8.4|php
@@ -131,7 +203,7 @@ httpd|apache2|usr/sbin/apache2|web
 openlitespeed|openlitespeed|usr/local/lsws/bin/lswsctrl|web
 mariadb|mariadb-server|usr/sbin/mariadbd|db
 mysql|mysql-server|usr/sbin/mysqld|db
-postgresql@16|postgresql-16|usr/lib/postgresql/16/bin/postgres|db
+postgresql@${pgver}|postgresql-${pgver}|usr/lib/postgresql/${pgver}/bin/postgres|db
 redis|redis-server|usr/bin/redis-server|cache
 memcached|memcached|usr/bin/memcached|cache
 dnsmasq|dnsmasq|usr/sbin/dnsmasq|dns
@@ -143,6 +215,10 @@ composer|composer|usr/local/bin/composer|tool
 EOF
   fi
 }
+
+# Seed the PG-version cache in the MAIN shell once per engine invocation, so the many
+# $(services) subshell lookups below inherit it instead of re-running apt/dnf queries.
+_pg_resolved_version >/dev/null 2>&1 || true
 
 # MariaDB and MySQL both materialise mysqld (MariaDB as a symlink or binary)
 # Decide by package manager; everything else falls back to probe checks.
@@ -164,6 +240,7 @@ svc_installed(){
           mkcert)  [ -x "/usr/local/bin/mkcert" ] || [ -x "/usr/bin/mkcert" ] ;;
           redis)   [ -x "/usr/bin/redis-server" ] || [ -x "/usr/sbin/redis-server" ] ;;
           mariadb) [ -x "/usr/libexec/mariadbd" ] || [ -x "/usr/sbin/mariadbd" ] ;;
+          postgresql|postgres|postgresql@*) _pg_installed ;;
           *) false ;;
         esac
         ;;
@@ -172,6 +249,7 @@ svc_installed(){
     case "$1" in
       mariadb) dpkg-query -W -f='${Status}\n' mariadb-server  2>/dev/null | grep -q 'ok installed' ;;
       mysql)   dpkg-query -W -f='${Status}\n' 'mysql-server*' 2>/dev/null | grep -q 'ok installed' ;;
+      postgresql|postgres|postgresql@*) _pg_installed ;;
       *)       local p; p="$(svc_probe "$1")"; [ -n "$p" ] && [ -x "$BREW_PREFIX/$p" ] ;;
     esac
   fi
@@ -268,11 +346,11 @@ _is_static_php(){ local l="/usr/sbin/php-fpm$1"; [ -L "$l" ] && { readlink "$l" 
 # upgrades or a previous OmniServ install) instead of failing instantly with "Could not get lock".
 _apt(){ $SUDO env DEBIAN_FRONTEND=noninteractive apt-get -o Dpkg::Use-Pty=0 -o DPkg::Lock::Timeout=300 "$@"; }
 _APT_UPDATED=false
-_apt_update_once(){ $_APT_UPDATED && return 0; _apt update >/dev/null 2>&1 || _apt update || true; _APT_UPDATED=true; }
+_apt_update_once(){ $_APT_UPDATED && return 0; _apt update >/dev/null 2>&1 || _apt update || true; _APT_UPDATED=true; _PG_VER=""; }
 
 _dnf(){ $SUDO dnf -y "$@"; }
 _DNF_UPDATED=false
-_dnf_check_once(){ $_DNF_UPDATED && return 0; _dnf check-update >/dev/null 2>&1 || true; _DNF_UPDATED=true; }
+_dnf_check_once(){ $_DNF_UPDATED && return 0; _dnf check-update >/dev/null 2>&1 || true; _DNF_UPDATED=true; _PG_VER=""; }
 
 _pkg_refresh_once(){
   if _is_fedora_family; then _dnf_check_once; else _apt_update_once; fi
@@ -350,6 +428,9 @@ cmd_install() {
   _pkg_refresh_once
   local key pkg v failed=0
   for key in "${targets[@]}"; do
+    # PostgreSQL is distro-resolved, not pinned: any postgresql[@NN]|postgres spelling
+    # (incl. a stale postgresql@16 from an older config/docs) means "the PG this distro ships".
+    case "$key" in postgresql|postgres|postgresql@*) key="postgresql@$(_pg_resolved_version)" ;; esac
     svc_exists "$key" || { warn "unknown service: $key (skipped)"; continue; }
     if svc_installed "$key"; then ok "$key already installed"; continue; fi
     pkg="$(svc_formula "$key")"
@@ -457,9 +538,24 @@ cmd_install() {
       postgresql@*)
         hdr "Installing $pkg"
         if _is_fedora_family; then
-          if _dnf install -y postgresql-server postgresql; then _disable_system_unit postgresql; ok "$key installed"; else no "install $key failed"; failed=1; fi
+          if _dnf install -y postgresql-server postgresql; then
+            # Fedora/RHEL don't auto-init a cluster on package install (PostgreSQL docs:
+            # postgresql-setup --initdb) — without /var/lib/pgsql/data/PG_VERSION the
+            # unit can never start.
+            if [ ! -s /var/lib/pgsql/data/PG_VERSION ] && command -v postgresql-setup >/dev/null 2>&1; then
+              $SUDO postgresql-setup --initdb >/dev/null 2>&1 || true
+            fi
+            _pg_bootstrap_role
+            _disable_system_unit postgresql
+            ok "$key installed"
+          else no "install $key failed"; failed=1; fi
         else
-          if _apt install -y "$pkg"; then _disable_system_unit postgresql; ok "$key installed"; else no "install $key failed"; failed=1; fi
+          # Try the resolved postgresql-<major>; if the archive has moved on since the
+          # resolver ran (stale apt lists), fall back to the `postgresql` metapackage —
+          # it always Depends: the major this release actually ships.
+          if _apt install -y "$pkg"; then _pg_bootstrap_role; _disable_system_unit postgresql; ok "$key installed";
+          elif _apt install -y postgresql; then _pg_bootstrap_role; _disable_system_unit postgresql; ok "$key installed (distro-supported PostgreSQL)";
+          else no "install $key failed"; failed=1; fi
         fi ;;
       mkcert)
         hdr "Installing mkcert + NSS tools"
@@ -503,6 +599,7 @@ cmd_update() {
   else targets=("$@"); fi
   local key role
   for key in "${targets[@]}"; do
+    case "$key" in postgresql|postgres|postgresql@*) key="postgresql@$(_pg_resolved_version)" ;; esac
     svc_exists "$key" || { warn "unknown service: $key"; continue; }
     svc_installed "$key" || { warn "$key not installed"; continue; }
     role="$(svc_role "$key")"
@@ -530,6 +627,7 @@ cmd_uninstall() {
   need_init; [ $# -ge 1 ] || die "usage: omniserv uninstall <svc>"
   local key pkg
   for key in "$@"; do
+    case "$key" in postgresql|postgres|postgresql@*) key="postgresql@$(_pg_resolved_version)" ;; esac
     svc_exists "$key" || { warn "unknown service: $key"; continue; }
     svc_installed "$key" || { warn "$key not installed"; continue; }
     # Portable static PHP: not a package — drop the symlink + the lib dir.
@@ -557,7 +655,7 @@ _systemd_unit(){
   case "$1" in
     mariadb)         echo mariadb ;;
     mysql)           if _is_fedora_family; then echo mysqld; else echo mysql; fi ;;
-    postgresql@*)    echo postgresql ;;
+    postgresql|postgresql@*) echo postgresql ;;
     redis)           if _is_fedora_family; then echo redis; else echo redis-server; fi ;;
     memcached)       echo memcached ;;
     dnsmasq)         echo dnsmasq ;;
@@ -714,7 +812,7 @@ brew_svc_running(){
   case "$arg" in
     mariadb|mariadb-server) unit=mariadb ;;
     mysql|mysql-server)     if _is_fedora_family; then unit=mysqld; else unit=mysql; fi ;;
-    postgresql-*)           unit=postgresql ;;
+    postgresql*|postgres)           unit=postgresql ;;
     redis|redis-server)     if _is_fedora_family; then unit=redis; else unit=redis-server; fi ;;
     *)                      unit="$(_systemd_unit "$arg")" ;;
   esac
@@ -971,35 +1069,95 @@ DESK
 # autostart can bind :80/:443 unattended. Nothing else is made passwordless — installs,
 # systemctl, mkcert, /etc/hosts writes all still go through a per-action polkit prompt.
 helper_installed(){
+  # Fast path: the rule file is re-checked on every 4-second api tick, so do NOT
+  # spawn sudo here when it exists (validated by visudo at install time).
   [ -f "$SUDOERS_FILE" ] 2>/dev/null && return 0
-  command -v sudo >/dev/null 2>&1 && sudo -n -l 2>/dev/null | grep -q "NOPASSWD:.*nginx" && return 0
-  command -v sudo >/dev/null 2>&1 && sudo -n "$(NGINX_BIN)" -v >/dev/null 2>&1 && return 0
+  command -v sudo >/dev/null 2>&1 || return 1
+  # Rule installed elsewhere? Probe a command a password-less rule would grant.
+  # nginx may not be installed yet, and sudo-rs formats `sudo -l` differently.
+  sudo -n /usr/bin/systemctl --version >/dev/null 2>&1 && return 0
+  sudo -n "$(NGINX_BIN)" -v >/dev/null 2>&1 && return 0
+  sudo -n -l 2>/dev/null | grep -qE "NOPASSWD:.*(nginx|systemctl)" && return 0
   return 1
 }
+_helper_elevate(){
+  local verb="$1" self; self="$(readlink -f "$0")"
+  if command -v pkexec >/dev/null 2>&1; then exec pkexec "$self" helper "$verb"; fi
+  if command -v sudo >/dev/null 2>&1; then exec sudo "$self" helper "$verb"; fi
+  die "administrator privileges required — run: sudo omniserv helper $verb"
+}
 helper_install(){
-  [ "$(id -u)" = 0 ] || exec pkexec "$(readlink -f "$0")" helper install
-  local u tmp; u="${USER_NAME:-${SUDO_USER:-}}"
+  [ "$(id -u)" = 0 ] || _helper_elevate install
+  local u tmp vout; u="${USER_NAME:-${SUDO_USER:-}}"
   [ -n "$u" ] && [ "$u" != root ] || die "could not determine the desktop user"
   tmp="$(mktemp)"
   cat > "$tmp" <<SUDO
 # OmniServ — let $u control nginx & systemd services without a password.
 # Remove with: sudo omniserv helper uninstall
-Defaults:$u !requiretty
 $u ALL=(root) NOPASSWD: /usr/sbin/nginx, /usr/bin/systemctl, /usr/bin/tee /etc/hosts
 SUDO
-  visudo -cf "$tmp" >/dev/null 2>&1 || { rm -f "$tmp"; die "sudoers validation failed — not installed"; }
-  install -m 0440 -o root -g root "$tmp" "$SUDOERS_FILE"; rm -f "$tmp"
+  # ⚠️ Do NOT add `Defaults:$u !requiretty`. sudo-rs (Ubuntu 26.04+, the default
+  # `sudo` there) rejects it as an unknown setting, which made visudo fail and the
+  # GUI's Enable button a no-op. requiretty is off by default on both sudo flavours.
+  vout="$(visudo -cf "$tmp" 2>&1)" || {
+    rm -f "$tmp"
+    die "sudoers validation failed — ${vout:-not installed}"
+  }
+  install -m 0440 -o root -g root "$tmp" "$SUDOERS_FILE" || {
+    rm -f "$tmp"
+    die "could not write $SUDOERS_FILE"
+  }
+  rm -f "$tmp"
+  # Verify from the invoking user's side, not just "the file exists": a rule for
+  # the wrong user (or a sudo flavour that ignores it) must not report success.
+  if ! runuser -u "$u" -- sudo -n /usr/bin/systemctl --version >/dev/null 2>&1; then
+    warn "rule written, but password-less sudo could not be verified for $u"
+    info "check /etc/sudoers.d/omniserv or run: sudo -l"
+  fi
   ok "password-less service control enabled (nginx & systemd daemons run without password)"
 }
 helper_uninstall(){
-  [ "$(id -u)" = 0 ] || exec pkexec "$(readlink -f "$0")" helper uninstall
+  [ "$(id -u)" = 0 ] || _helper_elevate uninstall
   rm -f "$SUDOERS_FILE" && ok "privileged helper removed" || die "remove failed"
 }
 
 # ── Databases (Ubuntu client / auth / path deltas) ───────────────────────────
 MYSQL_CLI(){ local c; for c in /usr/bin/mariadb /usr/bin/mysql; do [ -x "$c" ] && { echo "$c"; return; }; done; echo /usr/bin/mariadb; }
-PSQL_CLI(){ echo /usr/bin/psql; }
-PG_BIN(){ local v; for v in 17 16 15; do [ -x "/usr/lib/postgresql/$v/bin/$1" ] && { echo "/usr/lib/postgresql/$v/bin/$1"; return; }; done; echo "/usr/lib/postgresql/16/bin/$1"; }
+PSQL_CLI(){ if [ -x /usr/bin/psql ]; then echo /usr/bin/psql; else PG_BIN psql; fi; }
+# Highest installed PG major wins (Debian co-installs majors side by side; Fedora/PGDG
+# put binaries in /usr/bin or /usr/pgsql-<n>/bin) — no hardcoded version list to go stale.
+PG_BIN(){ local d; for d in $(ls -d /usr/lib/postgresql/*/bin /usr/pgsql-*/bin 2>/dev/null | sort -rV); do [ -x "$d/$1" ] && { echo "$d/$1"; return; }; done; if [ -x "/usr/bin/$1" ]; then echo "/usr/bin/$1"; return; fi; echo "/usr/lib/postgresql/$(_pg_resolved_version)/bin/$1"; }
+
+# PostgreSQL enable/disable/auto-start must be version-agnostic: an enabled file written
+# when the distro shipped postgresql@16 must still match (and be removable as) the
+# resolved postgresql@NN after a distro upgrade moves the major.
+eval "$(declare -f svc_enabled | sed '1s/^svc_enabled/_bh_shared_svc_enabled/')"
+svc_enabled(){
+  case "$1" in
+    postgresql|postgres|postgresql@*)
+      local f; f="$(ENABLED_FILE)"
+      if [ -f "$f" ]; then grep -qE '^postgres(ql)?(@[0-9]+)?$' "$f" && return 0; return 1; fi
+      svc_default_enabled "$1" ;;
+    *) _bh_shared_svc_enabled "$1" ;;
+  esac
+}
+cmd_enable(){
+  need_init; [ $# -ge 1 ] || die "usage: omniserv enable <svc>"
+  local k="$1"; case "$k" in postgresql|postgres|postgresql@*) k="postgresql@$(_pg_resolved_version)" ;; esac
+  svc_exists "$k" || die "unknown service: $1"; enable_svc "$k"; ok "$k will auto-start"
+}
+cmd_disable(){
+  need_init; [ $# -ge 1 ] || die "usage: omniserv disable <svc>"
+  local k="$1"
+  case "$k" in
+    postgresql|postgres|postgresql@*)
+      materialize_enabled; local f; f="$(ENABLED_FILE)"
+      { grep -vE '^postgres(ql)?(@[0-9]+)?$' "$f" > "$f.tmp" 2>/dev/null || true; }
+      mv "$f.tmp" "$f" 2>/dev/null || true
+      ok "postgresql@$(_pg_resolved_version) won't auto-start"; return ;;
+  esac
+  svc_exists "$k" || die "unknown service: $1"; disable_svc "$k"; ok "$k won't auto-start"
+}
 
 # Ubuntu MariaDB root@localhost defaults to unix_socket auth → only the OS root user
 # connects password-less. Try the user's own socket, then `sudo <client>` (root socket),
