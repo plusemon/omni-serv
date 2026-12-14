@@ -414,6 +414,7 @@ class OmniServApp(Adw.Application):
             return
         win.set_visible(True)
         win.present()
+        win.maybe_check_dependencies()
         self._unhold()
 
     def _bg_fallback(self, win) -> bool:

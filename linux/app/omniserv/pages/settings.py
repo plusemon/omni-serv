@@ -523,6 +523,18 @@ class SettingsPage(Gtk.Box):
         doc_row.add_suffix(doc_btn)
         g.add(doc_row)
 
+        # Dependency check — same audit the first-run setup runs: tools, core services and
+        # whether the mkcert CA is trusted by the system + every browser store.
+        dep_row = Adw.ActionRow(
+            title="Check Dependencies",
+            subtitle="Verify required tools, core services, and trusted HTTPS (mkcert CA in every browser)",
+        )
+        dep_btn = Gtk.Button(valign=Gtk.Align.CENTER)
+        dep_btn.set_child(Adw.ButtonContent(icon_name="emblem-synchronizing-symbolic", label="Check Now"))
+        dep_btn.connect("clicked", lambda *_: self.win.check_dependencies(force=True))
+        dep_row.add_suffix(dep_btn)
+        g.add(dep_row)
+
         # Rebuild Virtual Hosts
         regen_row = Adw.ActionRow(
             title="Rebuild All Virtual Hosts",

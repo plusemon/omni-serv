@@ -42,6 +42,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.pages: dict = {}
         self.applog: list = []   # recent verb activity, shown in the Dashboard activity log
         self._did_autostart = False
+        self._deps_scheduled = False
 
         self.toast_overlay = Adw.ToastOverlay()
         split = Adw.OverlaySplitView()
@@ -175,6 +176,9 @@ class MainWindow(Adw.ApplicationWindow):
         self.sidebar_list.select_row(self.sidebar_list.get_row_at_index(0))
         self.refresh()
         GLib.timeout_add_seconds(4, self._tick)
+        # First run after install/upgrade: verify every dependency (tools, core services,
+        # mkcert CA trusted in system + browser stores) and offer one-click fixes. Scheduled
+        # by do_activate() only when the window is actually shown (never on tray autostart).
         # auto update-check shortly after launch (throttled + gated by the toggle), then daily
         GLib.timeout_add_seconds(3, lambda: (self.check_updates(False), False)[1])
         GLib.timeout_add_seconds(24 * 3600, lambda: (self.check_updates(False), True)[1])
@@ -335,8 +339,8 @@ class MainWindow(Adw.ApplicationWindow):
 
         self.engine.run_async(list(args), done, env=env, force_root=force_root)
 
-    def run_progress(self, args, title, working, ok_msg, refresh=True) -> None:
-        D.run_progress(self, args, title, working, ok_msg, refresh=refresh)
+    def run_progress(self, args, title, working, ok_msg, refresh=True, on_done=None) -> None:
+        D.run_progress(self, args, title, working, ok_msg, refresh=refresh, on_done=on_done)
 
     def _applog(self, line: str) -> None:
         now = time.strftime("%H:%M:%S")
@@ -356,6 +360,17 @@ class MainWindow(Adw.ApplicationWindow):
 
     def doctor(self) -> None:
         D.doctor_dialog(self)
+
+    def check_dependencies(self, force: bool = False) -> None:
+        D.check_dependencies(self, force=force)
+
+    def maybe_check_dependencies(self) -> None:
+        """On the first launch after install/upgrade, audit dependencies once."""
+        if self._deps_scheduled:
+            return
+        if prefs.cfg_str("deps_checked_version", "") != self.app_version:
+            self._deps_scheduled = True
+            GLib.timeout_add_seconds(2, lambda: (self.check_dependencies(), False)[1])
 
     # ── dialog facades (delegating to dialogs module) ──
     def confirm(self, title, body, on_ok) -> None:

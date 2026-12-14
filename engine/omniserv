@@ -1595,6 +1595,11 @@ cmd_secure() {
   [ -f "$conf" ] && names="$(vhost_domains "$conf" | tr '\n' ' ')"
   ( cd "$BH_HOME/certs" && "$mkc" -cert-file "$domain.pem" -key-file "$domain-key.pem" $names ) \
     && ok "cert: $BH_HOME/certs/$domain.pem" || die "mkcert failed"
+  # Platform hook (Linux): a present rootCA.pem does NOT mean it's trusted — mkcert 1.4.4
+  # misses Chromium ≥127's XDG NSS database, so install/verify every browser store here.
+  if declare -F mkcert_ensure_trust >/dev/null; then
+    mkcert_ensure_trust "$mkc" || warn "certificate issued, but the local CA isn't trusted by every browser — run: omniserv trust"
+  fi
   _rerender_site_vhost "$domain"
   ok "secured: https://$domain"
 }
@@ -2830,6 +2835,8 @@ OmniServ — usage:
   omniserv adminer install                                      (Adminer at adminer.test)
   omniserv mailpit setup                                        (Mailpit catcher at mailpit.test; routes PHP mail())
   omniserv secure <domain>        trusted HTTPS via mkcert
+  omniserv deps                   check every dependency (tools, services, HTTPS trust)
+  omniserv trust                  install the local mkcert CA in system + browser stores
   omniserv dns                    set up *.test (dnsmasq + resolver)
   omniserv config {show|set <key> <value>}   (http_port/https_port/tld/sites_root/default_php/default_web)
   omniserv logs [file.log|--list] [lines]

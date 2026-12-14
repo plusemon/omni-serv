@@ -115,7 +115,8 @@ def helper_fallback(win, output: str) -> None:
     dlg.present()
 
 
-def run_progress(win, args: list[str], title: str, working: str, ok_msg: str, refresh: bool = True) -> None:
+def run_progress(win, args: list[str], title: str, working: str, ok_msg: str, refresh: bool = True,
+                 on_done: Callable[[int, str], None] | None = None) -> None:
     """Long verb (install/update/uninstall) with a VISIBLE modal progress dialog: an animated
     progress bar + status that stays up the whole time, then flips to '✓ done' / '✗ error' with a
     Close button. Replaces the easy-to-miss 3s toast for slow actions like installing Apache."""
@@ -129,7 +130,18 @@ def run_progress(win, args: list[str], title: str, working: str, ok_msg: str, re
     dlg.add_response("close", "Close")
     dlg.set_response_enabled("close", False)      # can't dismiss until it finishes
     dlg.set_close_response("close")
-    dlg.connect("response", lambda d, r: win.refresh() if refresh else None)
+    result: list = [None]
+
+    def on_response(d, r):
+        if refresh:
+            win.refresh()
+        if on_done and result[0] is not None:
+            try:
+                on_done(*result[0])
+            except Exception as e:  # noqa: BLE001
+                print("run_progress on_done:", e)
+
+    dlg.connect("response", on_response)
 
     src = GLib.timeout_add(110, lambda: (bar.pulse() or True))   # animate while running
     win.spinner.start()
@@ -150,6 +162,7 @@ def run_progress(win, args: list[str], title: str, working: str, ok_msg: str, re
             status.set_label(f"✗ {err}")
             status.add_css_class("error")
             win._applog(f"✗ {err}")
+        result[0] = (rc, out)
         dlg.set_response_enabled("close", True)
 
     win.engine.run_async(list(args), done, env=None)
@@ -897,6 +910,115 @@ def share_dialog(win, name: str, url: str) -> None:
     dlg.set_response_appearance("stop", Adw.ResponseAppearance.DESTRUCTIVE)
     dlg.connect("response", lambda d, r: win.run_verb(["tunnel", "stop", name],
                 f"Stopped sharing {name}") if r == "stop" else None)
+    dlg.present()
+
+
+def _deps_summary(output: str) -> dict:
+    """Parse the machine-readable SUMMARY lines emitted by `omniserv deps`."""
+    data: dict = {}
+    for line in (output or "").splitlines():
+        if line.startswith("SUMMARY "):
+            k, _, v = line[len("SUMMARY "):].partition("=")
+            data[k.strip()] = v.strip()
+    return data
+
+
+def check_dependencies(win, force: bool = False) -> None:
+    """Run the engine's full dependency/trust check.
+
+    Called once per app version on startup (first launch after install/upgrade) and
+    on demand from Settings. Only opens a dialog when something actually needs
+    attention, so healthy installs stay silent.
+    """
+    def done(rc, out):
+        ver = getattr(win, "app_version", "")
+        win.set_cfg("deps_checked_version", ver)
+        if rc == 0:
+            if force:
+                win.toast("All dependencies are installed and HTTPS is trusted")
+            return
+        show_setup_dialog(win, out)
+
+    win.engine.run_async(["deps"], done)
+
+
+def show_setup_dialog(win, output: str) -> None:
+    """Present missing dependencies / untrusted HTTPS with one-click fixes."""
+    summary = _deps_summary(output)
+    missing = [s for s in summary.get("missing-services", "").split(",") if s]
+    missing_tools = [t for t in summary.get("missing-tools", "").split(",") if t]
+    untrusted_ca = summary.get("untrusted-ca", "0") == "1"
+
+    dlg = Adw.MessageDialog(
+        transient_for=win,
+        heading="Finish setting up OmniServ",
+        body="Some required dependencies are missing or local HTTPS isn't trusted yet. "
+             "OmniServ can install and configure them for you.",
+    )
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, margin_top=4)
+    box.set_size_request(560, -1)
+
+    scroller = Gtk.ScrolledWindow(vexpand=True)
+    scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+    scroller.set_min_content_height(240)
+    scroller.set_max_content_height(380)
+    lines_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4,
+                        css_classes=["card", "bh-console-body"],
+                        margin_top=6, margin_bottom=6, margin_start=6, margin_end=6)
+    scroller.set_child(lines_box)
+    box.append(scroller)
+
+    cls_map = {"✓": "bh-step-ok", "✗": "bh-step-err", "!": "bh-step-warn"}
+    for line in (output or "").splitlines():
+        t = line.strip()
+        if not t or t.startswith("SUMMARY "):
+            continue
+        if t.startswith("──"):
+            lbl = Gtk.Label(label=t.strip("─ "), xalign=0, css_classes=["bh-brand"], wrap=True)
+        elif t[0] in cls_map:
+            lbl = Gtk.Label(label=t, xalign=0, css_classes=[cls_map[t[0]]], wrap=True)
+        else:
+            continue
+        lines_box.append(lbl)
+
+    if missing_tools:
+        hint = Gtk.Label(
+            label="Missing system tools: " + ", ".join(missing_tools)
+                  + ". Install them with your package manager (libnss3-tools / nss-tools), then re-run this check.",
+            xalign=0, wrap=True, css_classes=["dim-label", "caption"],
+        )
+        box.append(hint)
+
+    dlg.set_extra_child(box)
+    dlg.add_response("skip", "Continue Anyway")
+    if missing:
+        dlg.add_response("install", "Install Missing Services")
+        dlg.set_response_appearance("install", Adw.ResponseAppearance.SUGGESTED)
+        dlg.set_default_response("install")
+    if untrusted_ca:
+        dlg.add_response("trust", "Fix HTTPS Trust")
+        if not missing:
+            dlg.set_response_appearance("trust", Adw.ResponseAppearance.SUGGESTED)
+            dlg.set_default_response("trust")
+    dlg.add_response("doctor", "Run Doctor")
+    dlg.set_close_response("skip")
+
+    def on_response(d, r):
+        if r == "install":
+            win.run_progress(
+                ["install", *missing],
+                "Installing dependencies",
+                "Installing missing services: " + ", ".join(missing) + "…",
+                "Dependencies installed",
+                on_done=lambda rc, _out: check_dependencies(win) if rc == 0 else None,
+            )
+        elif r == "trust":
+            win.run_verb(["trust"], "Trusting the local HTTPS certificate…")
+            GLib.timeout_add_seconds(2, lambda: (check_dependencies(win), False)[1])
+        elif r == "doctor":
+            doctor_dialog(win)
+
+    dlg.connect("response", on_response)
     dlg.present()
 
 

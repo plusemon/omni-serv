@@ -75,7 +75,7 @@ def _is_elevation_error(text: str, rc: int) -> bool:
 # they need :80/:443 + systemctl). No enable/is-enabled mismatch: both the (root) enable and
 # the api's unprivileged `systemctl is-enabled omniserv.service` read the same SYSTEM state.
 _ALWAYS_PRIVILEGED = {"install", "update", "uninstall", "helper",
-                      "pma", "adminer", "loginitem"}
+                      "pma", "adminer", "loginitem", "trust"}
 
 
 def _needs_root(args: tuple, force_root: bool = False) -> bool:

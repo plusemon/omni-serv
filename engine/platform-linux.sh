@@ -586,6 +586,15 @@ cmd_install() {
     esac
     # Truth-check: confirm binary presence
     case "$key" in fnm|mailpit) ;; *) svc_installed "$key" || { no "$key did not install (binary missing)"; failed=1; } ;; esac
+    # mkcert alone doesn't make HTTPS trusted (and its NSS logic misses Chrome ≥127's
+    # XDG store) — install the local CA into every store as part of the setup.
+    if [ "$key" = mkcert ] && svc_installed mkcert; then
+      if mkcert_ensure_trust >/dev/null 2>&1; then
+        ok "local CA trusted for system + desktop browsers"
+      else
+        warn "local CA not yet trusted everywhere — run: omniserv trust"
+      fi
+    fi
   done
   return $failed
 }
@@ -819,6 +828,244 @@ brew_svc_running(){
   systemctl is-active --quiet "$unit"
 }
 
+# ── dependency + HTTPS-trust checks (install, first-run, doctor) ─────────────
+# `omniserv deps` is the single source of truth for "is this machine ready?".
+# The GUI runs it on first launch (and from Settings), and `install mkcert` /
+# `secure` call mkcert_ensure_trust() so a fresh setup never leaves Chrome
+# showing "Your connection is not private" for *.test.
+#
+# Why this exists: mkcert 1.4.4 only knows the legacy ~/.pki/nssdb location, but
+# Chrome/Chromium ≥127 keep their NSS database in the XDG data dir
+# ($XDG_DATA_HOME/pki/nssdb → ~/.local/share/pki/nssdb). `mkcert -install` can
+# therefore report success while modern Chrome still rejects the local CA.
+_bh_mkcert_bin(){
+  local b
+  for b in /usr/bin/mkcert /usr/local/bin/mkcert; do
+    [ -x "$b" ] && { printf '%s' "$b"; return 0; }
+  done
+  command -v mkcert 2>/dev/null || true
+}
+_bh_mkcert_caroot(){
+  local m; m="$(_bh_mkcert_bin)"
+  [ -n "$m" ] && "$m" -CAROOT 2>/dev/null || true
+}
+_bh_ca_cn(){
+  local root="$1"
+  openssl x509 -in "$root" -noout -subject -nameopt multiline 2>/dev/null \
+    | sed -n 's/^[[:space:]]*commonName[[:space:]]*=[[:space:]]*//p' | head -1
+}
+# True when a Chromium-family browser is installed (Chrome/Chromium/Brave/Edge/Vivaldi).
+_bh_chromium_installed(){
+  local b
+  for b in google-chrome google-chrome-stable chromium chromium-browser brave-browser microsoft-edge vivaldi; do
+    command -v "$b" >/dev/null 2>&1 && return 0
+  done
+  [ -x /opt/google/chrome/chrome ] && return 0
+  [ -d "$HOME/.config/google-chrome" ] || [ -d "$HOME/.config/chromium" ] || [ -d "$HOME/.config/BraveSoftware" ]
+}
+# Every NSS database a browser on this desktop may read. The XDG dir is listed for
+# Chromium-family installs (Chrome ≥127); legacy/snap/Firefox DBs only when they exist.
+_bh_nss_dbs(){
+  local d xdg
+  xdg="${XDG_DATA_HOME:-$HOME/.local/share}/pki/nssdb"
+  if [ -f "$xdg/cert9.db" ] || _bh_chromium_installed; then printf '%s\n' "$xdg"; fi
+  [ -f "$HOME/.pki/nssdb/cert9.db" ] && printf '%s\n' "$HOME/.pki/nssdb"
+  shopt -s nullglob
+  for d in "$HOME"/snap/chromium/current/.pki/nssdb "$HOME"/snap/chromium/*/.pki/nssdb; do
+    [ -f "$d/cert9.db" ] && printf '%s\n' "$d"
+  done
+  for d in "$HOME"/.mozilla/firefox/* "$HOME"/snap/firefox/common/.mozilla/firefox/*; do
+    [ -f "$d/cert9.db" ] && printf '%s\n' "$d"
+  done
+  shopt -u nullglob
+}
+# Run a browser-store command as the desktop user, even when the engine is root
+# (the GUI elevates via pkexec). Keeps cert9.db/key4.db owned by the user.
+_bh_as_desktop_user(){
+  if [ "$(id -u)" = 0 ] && [ -n "${USER_NAME:-}" ] && [ "$USER_NAME" != root ]; then
+    runuser -u "$USER_NAME" -- env HOME="$HOME" \
+      XDG_DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}" "$@"
+  else
+    "$@"
+  fi
+}
+_bh_system_trusted(){
+  local root="$1" b
+  [ -f "$root" ] || return 1
+  for b in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt; do
+    [ -f "$b" ] && openssl verify -CAfile "$b" "$root" >/dev/null 2>&1 && return 0
+  done
+  return 1
+}
+_bh_nss_trusted(){
+  local db="$1" cn="$2"
+  [ -n "$cn" ] && [ -f "$db/cert9.db" ] || return 1
+  command -v certutil >/dev/null 2>&1 || return 1
+  _bh_as_desktop_user certutil -V -d "sql:$db" -u L -n "$cn" >/dev/null 2>&1
+}
+_bh_ca_install_nss(){
+  local root="$1" cn="$2" db bad=0
+  while IFS= read -r db; do
+    [ -n "$db" ] || continue
+    # Firefox profiles must already exist; the Chrome paths can be created.
+    case "$db" in
+      */.mozilla/*|*/snap/firefox/*) [ -d "$db" ] || continue ;;
+      *) _bh_as_desktop_user mkdir -p "$db" 2>/dev/null || true ;;
+    esac
+    [ -d "$db" ] || continue
+    if [ ! -f "$db/cert9.db" ]; then
+      _bh_as_desktop_user certutil -N -d "sql:$db" --empty-password >/dev/null 2>&1 || { bad=1; continue; }
+    fi
+    _bh_nss_trusted "$db" "$cn" && continue
+    if _bh_as_desktop_user certutil -L -d "sql:$db" -n "$cn" >/dev/null 2>&1; then
+      _bh_as_desktop_user certutil -M -d "sql:$db" -n "$cn" -t "C,," >/dev/null 2>&1 || bad=1
+    else
+      _bh_as_desktop_user certutil -A -d "sql:$db" -t "C,," -n "$cn" -i "$root" >/dev/null 2>&1 || bad=1
+    fi
+  done < <(_bh_nss_dbs)
+  return "$bad"
+}
+# Make the local CA trusted in the system store AND every browser NSS database.
+# Idempotent; returns 0 only when both sides verify.
+mkcert_ensure_trust(){
+  local m="${1:-$(_bh_mkcert_bin)}" caroot root cn db bad=0
+  [ -n "$m" ] || { warn "mkcert is not installed — run: omniserv install mkcert"; return 1; }
+  caroot="$("$m" -CAROOT 2>/dev/null)"; root="$caroot/rootCA.pem"
+  if [ ! -f "$root" ]; then
+    info "creating the local mkcert CA…"
+    "$m" -install >/dev/null 2>&1 || { no "could not create the local CA"; return 1; }
+  fi
+  cn="$(_bh_ca_cn "$root")"; [ -n "$cn" ] || cn="mkcert development CA"
+  # System store (curl, OpenSSL apps). mkcert is idempotent and handles sudo/root.
+  _bh_system_trusted "$root" || "$m" -install >/dev/null 2>&1 || true
+  command -v certutil >/dev/null 2>&1 || {
+    no "certutil missing — install libnss3-tools (Debian/Ubuntu) or nss-tools (Fedora)"
+    return 1
+  }
+  _bh_ca_install_nss "$root" "$cn" || bad=1
+  # root may have written into the user's home — hand ownership back.
+  if [ "$(id -u)" = 0 ] && [ -n "${USER_NAME:-}" ] && [ "$USER_NAME" != root ]; then
+    chown -R "$USER_NAME":"${GROUP_NAME:-$USER_NAME}" "$HOME/.local/share/pki" "$HOME/.pki" 2>/dev/null || true
+  fi
+  while IFS= read -r db; do
+    [ -f "$db/cert9.db" ] || continue
+    _bh_nss_trusted "$db" "$cn" || bad=1
+  done < <(_bh_nss_dbs)
+  _bh_system_trusted "$root" || bad=1
+  [ "$bad" = 0 ]
+}
+
+cmd_trust(){
+  svc_installed mkcert || die "mkcert not installed — run: omniserv install mkcert"
+  if ! command -v certutil >/dev/null 2>&1; then
+    [ "$(id -u)" = 0 ] || die "certutil is required — run: sudo apt install libnss3-tools"
+    if _is_fedora_family; then _dnf install -y nss-tools >/dev/null 2>&1 || true
+    else _apt install -y libnss3-tools >/dev/null 2>&1 || true; fi
+    command -v certutil >/dev/null 2>&1 || die "could not install certutil (libnss3-tools / nss-tools)"
+  fi
+  mkcert_ensure_trust || die "could not install the local CA in every trust store"
+  ok "local CA trusted for the desktop browser(s)"
+  info "fully restart Chrome/Chromium/Firefox so the new trust is loaded"
+}
+
+cmd_deps(){
+  local rc=0 missing_svcs="" missing_tools="" untrusted=0
+  hdr "OmniServ dependencies"
+
+  _dep_tool(){
+    local t="$1" pkg="$2" p
+    if p="$(command -v "$t" 2>/dev/null)"; then
+      ok "$(printf '%-12s %s' "$t" "$p")"
+    else
+      no "$(printf '%-12s not found — install %s' "$t" "$pkg")"
+      missing_tools+="${missing_tools:+,}$t"; rc=1
+    fi
+  }
+  _dep_tool bash bash
+  _dep_tool python3 python3
+  _dep_tool curl curl
+  _dep_tool unzip unzip
+  _dep_tool openssl openssl
+  _dep_tool certutil libnss3-tools
+  _dep_tool pkexec policykit-1
+  if python3 -c 'import gi; gi.require_version("Gtk","4.0"); gi.require_version("Adw","1"); from gi.repository import Gtk, Adw' >/dev/null 2>&1; then
+    ok "GTK4 / libadwaita Python bindings"
+  else
+    no "GTK4 / libadwaita bindings — install python3-gi gir1.2-gtk-4.0 gir1.2-adw-1"
+    rc=1
+  fi
+
+  hdr "Core services"
+  local defphp key
+  defphp="$(jget default_php 8.4)"; defphp="${defphp#php@}"
+  for key in nginx "php@$defphp" mariadb mkcert dnsmasq mailpit; do
+    if svc_installed "$key"; then
+      ok "$key"
+    else
+      no "$key — install with: omniserv install $key"
+      missing_svcs+="${missing_svcs:+,}$key"; rc=1
+    fi
+  done
+
+  hdr "HTTPS trust (local mkcert CA)"
+  local caroot root cn db xdg
+  if svc_installed mkcert; then
+    caroot="$(_bh_mkcert_caroot)"; root="$caroot/rootCA.pem"
+    if [ -f "$root" ]; then
+      cn="$(_bh_ca_cn "$root")"
+      ok "local CA $root"
+      if _bh_system_trusted "$root"; then
+        ok "system trust store"
+      else
+        no "system trust store — run: omniserv trust"; untrusted=1
+      fi
+      while IFS= read -r db; do
+        [ -f "$db/cert9.db" ] || continue
+        if _bh_nss_trusted "$db" "$cn"; then
+          ok "browser trust: $db"
+        else
+          no "browser trust: $db — run: omniserv trust"; untrusted=1
+        fi
+      done < <(_bh_nss_dbs)
+      xdg="${XDG_DATA_HOME:-$HOME/.local/share}/pki/nssdb"
+      if [ ! -f "$xdg/cert9.db" ] && _bh_chromium_installed; then
+        warn "Chrome/Chromium trust database not created yet ($xdg) — run: omniserv trust"
+        untrusted=1
+      fi
+    else
+      no "local CA not created yet — run: omniserv trust"; untrusted=1
+    fi
+  else
+    no "mkcert not installed — run: omniserv install mkcert"; untrusted=1
+  fi
+  [ "$untrusted" = 0 ] || rc=1
+
+  hdr "Ports & coexistence"
+  local p
+  for p in 80 443; do
+    if ss -ltnH "( sport = :$p )" 2>/dev/null | grep -q .; then
+      if nginx_running || apache_running || ols_running 2>/dev/null; then
+        ok "port :$p in use by OmniServ"
+      else
+        warn "port :$p is in use by another process"
+      fi
+    else
+      ok "port :$p is free"
+    fi
+  done
+  systemctl is-enabled --quiet nginx 2>/dev/null   && warn "distro nginx unit is enabled — disable it so OmniServ owns :80/:443"
+  systemctl is-enabled --quiet apache2 2>/dev/null && warn "distro apache2 unit is enabled — disable it so OmniServ owns :80/:443"
+  systemctl is-enabled --quiet httpd 2>/dev/null   && warn "distro httpd unit is enabled — disable it so OmniServ owns :80/:443"
+
+  hdr "Summary"
+  [ "$rc" = 0 ] && ok "all required dependencies are present and trusted" \
+                 || no "some dependencies need attention"
+  printf 'SUMMARY missing-services=%s\n' "$missing_svcs"
+  printf 'SUMMARY missing-tools=%s\n' "$missing_tools"
+  printf 'SUMMARY untrusted-ca=%s\n' "$untrusted"
+  return "$rc"
+}
+
 # ── doctor (Linux flavour: detect system daemons squatting on our ports) ─────
 cmd_doctor() {
   if _is_fedora_family; then
@@ -875,6 +1122,25 @@ cmd_doctor() {
   systemctl is-enabled --quiet apache2 2>/dev/null && warn "the distro 'apache2' unit is enabled — disable it: sudo systemctl disable --now apache2"
   systemctl is-enabled --quiet httpd 2>/dev/null   && warn "the distro 'httpd' unit is enabled — disable it: sudo systemctl disable --now httpd"
   systemctl is-active  --quiet systemd-resolved 2>/dev/null && info "systemd-resolved owns 127.0.0.53:53 — OmniServ uses /etc/hosts for *.test by default (wildcard dnsmasq is opt-in)"
+  hdr "Dependencies & HTTPS trust"
+  local defphp caroot root cn db
+  defphp="$(jget default_php 8.4)"; defphp="${defphp#php@}"
+  for key in nginx "php@$defphp" mariadb mkcert dnsmasq mailpit; do
+    svc_installed "$key" || no "$key not installed — run: omniserv install $key"
+  done
+  if svc_installed mkcert; then
+    caroot="$(_bh_mkcert_caroot)"; root="$caroot/rootCA.pem"
+    if [ -f "$root" ]; then
+      cn="$(_bh_ca_cn "$root")"
+      _bh_system_trusted "$root" && ok "mkcert CA trusted in the system store" || no "mkcert CA missing from the system store — run: omniserv trust"
+      while IFS= read -r db; do
+        [ -f "$db/cert9.db" ] || continue
+        _bh_nss_trusted "$db" "$cn" && ok "mkcert CA trusted by browser: $db" || no "mkcert CA not trusted by browser: $db — run: omniserv trust"
+      done < <(_bh_nss_dbs)
+    else
+      no "mkcert local CA not created — run: omniserv trust"
+    fi
+  fi
 }
 
 # ── DNS for *.test on Linux  (hosts-file default; wildcard is opt-in) ─────────
@@ -2001,4 +2267,6 @@ probe_version(){
 # before the shared `case`), so the shared engine + macOS build stay untouched.
 case "${1:-}" in
   self-update|self_update|selfupdate) cmd_self_update "${@:2}"; exit $? ;;
+  deps|dependencies) cmd_deps; exit $? ;;
+  trust)             cmd_trust; exit $? ;;
 esac
