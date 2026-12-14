@@ -238,6 +238,17 @@ searchentry, entry {
   background-color: #ffffff;
   border-color: rgba(0, 0, 0, 0.08);
 }
+/* Release-notes card: style.css hardcodes a near-black surface, so the light
+   palette must supply its own background + foreground or the text goes dark-on-dark. */
+.bh-updater-notes-box {
+  background-color: #ffffff;
+  border-color: rgba(0, 0, 0, 0.08);
+  color: #1f2328;
+}
+/* Metric progress track: the dark palette's white-alpha trough is invisible on white. */
+.bh-metric progressbar trough {
+  background-color: rgba(0, 0, 0, 0.08);
+}
 .bh-metric .bh-metric-val {
   color: #1f2328;
 }
