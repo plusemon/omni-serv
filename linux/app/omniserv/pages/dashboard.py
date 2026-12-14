@@ -445,7 +445,7 @@ class DashboardPage(Gtk.Box):
     # Pick one deterministic target so the switch always says exactly what it will do.
     _SERVICE_PRIORITY = {
         "web": ["nginx", "httpd", "openlitespeed"],
-        "db": ["mariadb", "mysql", "postgresql@17", "postgresql@16", "postgresql"],
+        "db": ["mariadb", "mysql", "postgresql"],
         "cache": ["redis", "memcached"],
     }
 
@@ -514,7 +514,7 @@ class DashboardPage(Gtk.Box):
                    f"{len(php_vers)} installed", any(s["role"] == "php" and s.get("running") for s in services),
                    missing=not php_vers)
         maria, my = run("mariadb"), run("mysql")
-        pg = run("postgresql@17") or run("postgresql@16") or run("postgresql")
+        pg = any(s["key"].startswith("postgresql") and s.get("running") for s in services)
         dbrun = maria or my or pg
         self._fill(self.c_db, "MariaDB" if maria else "MySQL" if my else "PostgreSQL" if pg else "MySQL / MariaDB",
                    "running" if dbrun else "stopped", dbrun)

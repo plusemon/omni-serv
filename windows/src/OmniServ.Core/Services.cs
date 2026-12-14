@@ -44,7 +44,7 @@ public static class Services
         // Show the REAL installed version (parsed from the binary dir); generic name when absent.
         "mysql"     => Tools.DbVersionFor("mysql")   is { } mv ? $"MySQL {mv}"   : "MySQL",
         "mariadb"   => Tools.DbVersionFor("mariadb") is { } dv ? $"MariaDB {dv}" : "MariaDB",
-        "postgresql"=> "PostgreSQL 16",
+        "postgresql"=> "PostgreSQL",
         "redis"     => "Redis",
         "memcached" => "Memcached",
         "mailpit"   => "Mailpit",

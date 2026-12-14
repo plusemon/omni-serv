@@ -269,7 +269,7 @@ final class AppState {
         snapshot?.services.contains { ($0.key == "mariadb" || $0.key == "mysql") && $0.running } ?? false
     }
     var pgRunning: Bool {
-        snapshot?.services.contains { $0.key == "postgresql@17" && $0.running } ?? false
+        snapshot?.services.contains { $0.key.hasPrefix("postgresql") && $0.running } ?? false
     }
     /// The installed MySQL-family service key (MariaDB or MySQL), or "mariadb" as the
     /// default install target when neither is installed yet.
@@ -278,7 +278,14 @@ final class AppState {
     }
     var mysqlLabel: String { mysqlServiceKey == "mysql" ? "MySQL" : "MariaDB" }
     var mysqlInstalled: Bool { serviceInstalled("mariadb") || serviceInstalled("mysql") }
-    var pgInstalled: Bool { serviceInstalled("postgresql@17") }
+    var pgInstalled: Bool {
+        snapshot?.services.contains { $0.key.hasPrefix("postgresql") && $0.installed } ?? false
+    }
+    /// The PostgreSQL service key as the engine reports it (`postgresql` — never a
+    /// pinned postgresql@NN), used as the install/start/stop target.
+    var pgServiceKey: String {
+        snapshot?.services.first { $0.key.hasPrefix("postgresql") }?.key ?? "postgresql"
+    }
 
     /// Engine choices for the "Create database" picker — only the installed engines.
     var dbEngineOptions: [(tag: String, label: String)] {

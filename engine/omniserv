@@ -38,7 +38,7 @@ nginx|nginx|bin/nginx|web
 httpd|httpd|bin/httpd|web
 mariadb|mariadb|opt/mariadb/bin/mariadb|db
 mysql|mysql|opt/mysql/bin/mysql|db
-postgresql@17|postgresql@17|opt/postgresql@17/bin/postgres|db
+postgresql|postgresql|opt/postgresql/bin/postgres|db
 redis|redis|bin/redis-server|cache
 memcached|memcached|bin/memcached|cache
 dnsmasq|dnsmasq|sbin/dnsmasq|dns
@@ -55,7 +55,32 @@ svc_formula(){ services | awk -F'|' -v k="$1" '$1==k{print $2}'; }
 svc_probe(){   services | awk -F'|' -v k="$1" '$1==k{print $3}'; }
 svc_role(){    services | awk -F'|' -v k="$1" '$1==k{print $4}'; }
 svc_exists(){  services | awk -F'|' -v k="$1" '$1==k{f=1} END{exit !f}'; }
-svc_installed(){ local p; p="$(svc_probe "$1")"; [ -n "$p" ] && [ -x "$BREW_PREFIX/$p" ]; }
+# PostgreSQL is deliberately NOT pinned to a major (no postgresql@17): Homebrew's
+# unversioned `postgresql` formula always tracks the current major, and versioned kegs
+# stop receiving updates (then get removed) once upstream moves on — the pin is what
+# broke installs. Older installs may still have ONLY a versioned keg (opt/postgresql@NN)
+# with its data dir + brew service, so resolve to whatever is actually installed:
+# the highest opt/postgresql@NN keg wins for service control, while opt/postgresql
+# (symlink to the newest keg) supplies client binaries when present.
+pg_formula_name(){
+  local d best="" n
+  for d in "$BREW_PREFIX/opt"/postgresql@*/bin/postgres; do
+    [ -x "$d" ] || continue
+    n="$(basename "$(dirname "$(dirname "$d")")")"
+    case "$n" in postgresql@*) { [ -z "$best" ] || [ "${n#postgresql@}" -gt "${best#postgresql@}" ]; } && best="$n" ;; esac
+  done
+  if [ -n "$best" ]; then echo "$best"; else echo postgresql; fi
+}
+pg_bin_dir(){
+  if [ -x "$BREW_PREFIX/opt/postgresql/bin/postgres" ]; then echo "$BREW_PREFIX/opt/postgresql/bin"; return; fi
+  local f; f="$(pg_formula_name)"; echo "$BREW_PREFIX/opt/$f/bin"
+}
+svc_installed(){
+  case "$1" in
+    postgresql*) local f; f="$(pg_formula_name)"; [ -x "$BREW_PREFIX/opt/$f/bin/postgres" ] ;;
+    *) local p; p="$(svc_probe "$1")"; [ -n "$p" ] && [ -x "$BREW_PREFIX/$p" ] ;;
+  esac
+}
 
 # ── auto-start set ("default" services) ──────────────────────────────────────
 # Which services 'start all' brings up. Stored one key per line; when the file is
@@ -172,7 +197,7 @@ JSON
 # ── install (brew wrapper) ───────────────────────────────────────────────────
 cmd_install() {
   need_init
-  [ $# -ge 1 ] || die "usage: omniserv install <svc|all>  (e.g. nginx, httpd, dnsmasq, mkcert, redis, postgresql@17, mailpit, node)"
+  [ $# -ge 1 ] || die "usage: omniserv install <svc|all>  (e.g. nginx, httpd, dnsmasq, mkcert, redis, postgresql, mailpit, node)"
   [ -n "$BREW" ] || die "Homebrew not found — install from https://brew.sh"
   local targets=()
   if [ "$1" = "all" ]; then
@@ -181,6 +206,7 @@ cmd_install() {
     targets=("$@")
   fi
   for key in "${targets[@]}"; do
+    case "$key" in postgresql|postgres|postgresql@*) key=postgresql ;; esac
     svc_exists "$key" || { warn "unknown service: $key (skipped)"; continue; }
     if svc_installed "$key"; then ok "$key already installed"; continue; fi
     local formula; formula="$(svc_formula "$key")"
@@ -199,7 +225,12 @@ svc_stop_any(){
 }
 
 # Is a brew-services formula currently started?
-brew_svc_running(){ brew services list 2>/dev/null | awk -v f="$1" '$1==f && $2=="started"{e=1} END{exit !e}'; }
+brew_svc_running(){
+  case "$1" in
+    postgresql|postgresql@*) brew services list 2>/dev/null | awk '$1 ~ /^postgresql(@[0-9]+)?$/ && $2=="started"{e=1} END{exit !e}' ;;
+    *) brew services list 2>/dev/null | awk -v f="$1" '$1==f && $2=="started"{e=1} END{exit !e}' ;;
+  esac
+}
 
 # Standard post-upgrade step for MariaDB/MySQL — the same `mariadb-upgrade` you'd run on a
 # live box: migrates the system / privilege tables to the new server version. No dump — the
@@ -1745,6 +1776,7 @@ db_secure_bind(){
 
 brew_svc(){ # action key
   local action="$1" key="$2" formula; formula="$(svc_formula "$key")"
+  case "$key" in postgresql*) formula="$(pg_formula_name)" ;; esac
   svc_installed "$key" || { warn "$key not installed"; return; }
   case "$action:$key" in start:mariadb|start:mysql) db_secure_bind ;; esac
   brew services "$action" "$formula" >/dev/null 2>&1 && ok "$key $action" || no "$key $action failed"
@@ -1810,7 +1842,7 @@ cmd_start() {
     php|php@*) fpm_start "$(php_key "$what")" ;;
     php*) fpm_start "$(php_key "${what#php}")" ;;
     dnsmasq) cmd_dns ;;
-    mariadb|mysql|postgresql@17|redis|memcached|mailpit) brew_svc start "$what" ;;
+    mariadb|mysql|postgresql*|redis|memcached|mailpit) brew_svc start "$what" ;;
     python|fnm) ok "$what is a tool, not a daemon — it's ready once installed" ;;
     *) die "start: unknown target $what" ;;
   esac
@@ -1825,7 +1857,7 @@ cmd_stop() {
     php|php@*) fpm_stop "$(php_key "$what")" ;;
     php*) fpm_stop "$(php_key "${what#php}")" ;;
     dnsmasq) dnsmasq_stop ;;
-    mariadb|mysql|postgresql@17|redis|memcached|mailpit) brew_svc stop "$what" ;;
+    mariadb|mysql|postgresql*|redis|memcached|mailpit) brew_svc stop "$what" ;;
     python|fnm) ok "$what is a tool, not a daemon — nothing to stop" ;;
     *) die "stop: unknown target $what" ;;
   esac
@@ -1842,8 +1874,8 @@ cmd_restart() {
 
 # ── databases (mysql/mariadb + postgresql) ──────────────────────────────────
 MYSQL_CLI(){ [ -x "$BREW_PREFIX/bin/mysql" ] && echo "$BREW_PREFIX/bin/mysql" || command -v mysql 2>/dev/null || command -v mariadb 2>/dev/null || echo /usr/bin/mysql; }
-PSQL_CLI(){ echo "$BREW_PREFIX/opt/postgresql@17/bin/psql"; }
-PG_BIN(){ echo "$BREW_PREFIX/opt/postgresql@17/bin/$1"; }
+PSQL_CLI(){ echo "$(pg_bin_dir)/psql"; }
+PG_BIN(){ echo "$(pg_bin_dir)/$1"; }
 
 db_valid_name(){ [[ "$1" =~ ^[A-Za-z0-9_]+$ ]] || die "invalid db name '$1' (use letters, digits, underscore)"; }
 # Site name = a DNS label — prevents path traversal + nginx-config injection.
@@ -2684,7 +2716,7 @@ cmd_api() {
       dns) dnsmasq_running && running=true ;;
       # mkcert (tls) + fnm (node) + python aren't daemons — once installed they're ready, so "active".
       tls|node|python) [ "$installed" = true ] && running=true ;;
-      *)   printf '%s\n' "$brewlist" | awk -v f="$formula" '$1==f && $2=="started"{x=1} END{exit !x}' && running=true ;;
+      *)   printf '%s\n' "$brewlist" | awk -v f="$formula" '($1==f || (f=="postgresql" && $1 ~ /^postgresql(@[0-9]+)?$/)) && $2=="started"{x=1} END{exit !x}' && running=true ;;
     esac
     local en=false; svc_enabled "$key" && en=true
     local row; row="$(printf '{"key":"%s","formula":"%s","role":"%s","installed":%s,"running":%s,"enabled":%s,"version":"%s"}' \

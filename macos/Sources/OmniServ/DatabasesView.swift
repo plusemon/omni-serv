@@ -31,7 +31,7 @@ struct DatabasesView: View {
                     Text("Database servers").font(.headline).foregroundStyle(.secondary)
                     VStack(spacing: 0) {
                         DbServerRow(label: state.mysqlLabel, key: state.mysqlServiceKey, isMysqlFamily: true)
-                        DbServerRow(label: "PostgreSQL", key: "postgresql@17", isMysqlFamily: false)
+                        DbServerRow(label: "PostgreSQL", key: state.pgServiceKey, isMysqlFamily: false)
                     }
                     .background(.quaternary.opacity(0.4))
                     .clipShape(RoundedRectangle(cornerRadius: 8))
@@ -142,7 +142,7 @@ struct DatabasesView: View {
 struct DbServerRow: View {
     @Environment(AppState.self) private var state
     let label: String          // "MariaDB" / "MySQL" / "PostgreSQL"
-    let key: String            // service key: "mariadb" / "mysql" / "postgresql@17"
+    let key: String            // service key: "mariadb" / "mysql" / "postgresql"
     let isMysqlFamily: Bool
     @State private var rootSheet = false
 
