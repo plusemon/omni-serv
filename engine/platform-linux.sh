@@ -1586,8 +1586,8 @@ php_ioncube(){
     ( cd "$dir" && unzip -oq loaders.zip ) || die "unzip failed"
     ok "loaders in $dir/ioncube"
   fi
-  local IFS='|' key formula probe role
-  while read -r key formula probe role; do
+  local key formula probe role
+  while IFS='|' read -r key formula probe role; do
     [ "$role" = php ] || continue
     svc_installed "$key" || continue
     [ "$target" = all ] || [ "$target" = "$key" ] || [ "$target" = "$(php_label "$key")" ] || continue
@@ -1619,9 +1619,9 @@ php_ioncube(){
 php_status(){
   # Same as the shared version, but "configured" is detected at the DISTRO conf.d path this
   # platform writes to (the shared version only looks in OmniServ's own conf.d).
-  local IFS='|' key formula probe role
+  local key formula probe role
   hdr "PHP versions"
-  while read -r key formula probe role; do
+  while IFS='|' read -r key formula probe role; do
     [ "$role" = php ] || continue
     svc_installed "$key" || continue
     local b="${BREW_PREFIX}/${probe}" ic="no" mm; mm="$(php_mm "$key")"

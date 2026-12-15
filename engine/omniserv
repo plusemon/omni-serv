@@ -99,8 +99,8 @@ svc_enabled(){
 }
 materialize_enabled(){
   local f; f="$(ENABLED_FILE)"; [ -f "$f" ] && return 0
-  local IFS='|' key _a _b _c; : > "$f"
-  while read -r key _a _b _c; do [ -n "$key" ] && svc_default_enabled "$key" && echo "$key" >> "$f"; done < <(services)
+  local key _a _b _c; : > "$f"
+  while IFS='|' read -r key _a _b _c; do [ -n "$key" ] && svc_default_enabled "$key" && echo "$key" >> "$f"; done < <(services)
   return 0
 }
 enable_svc(){ materialize_enabled; local f; f="$(ENABLED_FILE)"; grep -qxF "$1" "$f" || echo "$1" >> "$f"; }
@@ -269,8 +269,8 @@ cmd_update() {
   brew update >/dev/null 2>&1 || true
   if [ "$1" = all ]; then
     hdr "Updating all installed services → latest stable"
-    local IFS='|' key _f _p _r
-    while read -r key _f _p _r; do
+    local key _f _p _r
+    while IFS='|' read -r key _f _p _r; do
       [ -n "$key" ] || continue; svc_installed "$key" || continue
       update_one "$key"
     done < <(services)
@@ -1801,8 +1801,8 @@ start_all(){
     fpm_running "$pk" && continue
     ( fpm_start "$pk" ) || warn "$pk failed to start (continuing)"
   done
-  local IFS='|' key formula probe role
-  while read -r key formula probe role; do
+  local key formula probe role
+  while IFS='|' read -r key formula probe role; do
     [ -n "$key" ] || continue
     svc_installed "$key" || continue
     svc_enabled "$key" || continue
@@ -1829,8 +1829,8 @@ stop_all(){
   nginx_stop
   apache_running && apache_stop || true
   local k; for k in $(fpm_keys); do fpm_stop "$k"; done
-  local IFS='|' key formula probe role
-  while read -r key formula probe role; do
+  local key formula probe role
+  while IFS='|' read -r key formula probe role; do
     [ -n "$key" ] || continue
     case "$role" in db|cache|mail) svc_installed "$key" && brew_svc stop "$key" >/dev/null 2>&1 || true ;; esac
   done < <(services)
@@ -2327,8 +2327,8 @@ php_ini_path(){
     local src=""
     for t in "$dir/php.ini-development" "$dir/php.ini-production"; do [ -f "$t" ] && { src="$t"; break; }; done
     if [ -z "$src" ]; then
-      local IFS='|' k _f _p _r sb
-      while read -r k _f _p _r; do
+      local k _f _p _r sb
+      while IFS='|' read -r k _f _p _r; do
         [ "$_r" = php ] || continue; [ "$k" = "$key" ] && continue
         svc_installed "$k" || continue
         sb="$(php_cli_bin "$k")"; [ -x "$sb" ] || continue
@@ -2407,8 +2407,8 @@ php_ioncube(){
     ok "loaders in $dir/ioncube"
   fi
   # configure each installed php (or one)
-  local IFS='|' key formula probe role
-  while read -r key formula probe role; do
+  local key formula probe role
+  while IFS='|' read -r key formula probe role; do
     [ "$role" = php ] || continue
     svc_installed "$key" || continue
     [ "$target" = all ] || [ "$target" = "$key" ] || [ "$target" = "$(php_label "$key")" ] || continue
@@ -2434,9 +2434,9 @@ php_ioncube(){
 }
 
 php_status(){
-  local IFS='|' key formula probe role
+  local key formula probe role
   hdr "PHP versions"
-  while read -r key formula probe role; do
+  while IFS='|' read -r key formula probe role; do
     [ "$role" = php ] || continue
     svc_installed "$key" || continue
     local b="${BREW_PREFIX}/${probe}" ic="no" cd_dir
@@ -2705,8 +2705,7 @@ cmd_api() {
   need_init
   local brewlist; brewlist="$(brew services list 2>/dev/null || true)"
   local svcs="" first=1
-  local IFS='|'
-  while read -r key formula probe role; do
+  while IFS='|' read -r key formula probe role; do
     [ -z "$key" ] && continue
     local installed=false running=false version=""
     # Use svc_installed (not a bare -x on $probe) so platform overrides can disambiguate services that
@@ -2781,8 +2780,7 @@ cmd_doctor() {
   [ -d "$BH_HOME" ] && ok "config root: $BH_HOME" || warn "not initialized — run: omniserv init"
 
   hdr "Engines (installed via Homebrew)"
-  local IFS='|'
-  while read -r key formula probe role; do
+  while IFS='|' read -r key formula probe role; do
     [ -z "$key" ] && continue
     local bin="$BREW_PREFIX/$probe"
     if [ -x "$bin" ]; then

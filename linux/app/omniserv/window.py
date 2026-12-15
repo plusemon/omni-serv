@@ -228,7 +228,7 @@ class MainWindow(Adw.ApplicationWindow):
 
     def _update_stack_controls(self, data: dict) -> None:
         services = data.get("services", [])
-        daemons = {"nginx", "httpd", "mariadb", "postgresql",
+        daemons = {"nginx", "httpd", "mariadb", "mysql", "postgresql",
                    "redis", "memcached", "mailpit"}
         any_running = any(s.get("running") for s in services)
         to_start = any(
