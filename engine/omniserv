@@ -170,7 +170,7 @@ pid_alive(){ local p="${1:-}"; [ -n "$p" ] && ps -p "$p" >/dev/null 2>&1; }
 # ── init ────────────────────────────────────────────────────────────────────
 cmd_init() {
   hdr "Initializing OmniServ at $BH_HOME"
-  for d in config nginx/sites apache/sites php logs run sites certs tmp; do mkdir -p "$BH_HOME/$d"; done
+  for d in config nginx/sites apache/sites php logs run sites certs tmp config/sites; do mkdir -p "$BH_HOME/$d"; done
   for d in client_body proxy fastcgi uwsgi scgi; do mkdir -p "$BH_HOME/tmp/$d"; done
   local cfg="$BH_HOME/config/omniserv.json"
   if [ ! -f "$cfg" ]; then
@@ -440,16 +440,28 @@ vhost_server_names(){
 }
 
 # common: emit the nginx listen/ssl lines for a domain
+# $2 = site name (optional); when force-https is on for that site and HTTPS is
+# provisioned, emit a scheme-based 301 redirect so plain HTTP always reaches HTTPS.
 nginx_listen_block() {
-  local domain="$1" http https cert key
+  local domain="$1" name="$2" http https cert key
   http="$(jget http_port 80)"; https="$(jget https_port 443)"
   cert="$BH_HOME/certs/$domain.pem"; key="$BH_HOME/certs/$domain-key.pem"
   printf '    listen 127.0.0.1:%s;\n' "$http"
   if [ -f "$cert" ] && [ -f "$key" ]; then
     printf '    listen 127.0.0.1:%s ssl;\n    ssl_certificate %s;\n    ssl_certificate_key %s;\n' "$https" "$cert" "$key"
+    if [ -n "$name" ] && site_force_https_on "$name"; then
+      printf '    if ($scheme != "https") { return 301 https://\$host\$request_uri; }\n'
+    fi
   else
     printf '    # HTTPS not provisioned — run: omniserv secure %s\n' "$domain"
   fi
+}
+
+# True when force-https redirect is enabled for site $1 (sidecar config/sites/<name>.json).
+site_force_https_on(){
+  local f="$BH_HOME/config/sites/$1.json"
+  [ -f "$f" ] || return 1
+  sed -n 's/.*"force_https"[[:space:]]*:[[:space:]]*\(true\|on\).*/\1/p' "$f" | grep -qxE 'true|on'
 }
 
 render_nginx_php_vhost() {
@@ -459,7 +471,7 @@ render_nginx_php_vhost() {
   cat > "$conf" <<NGINX
 # OmniServ site: $name  ($domain)  php=$phpkey server=nginx
 server {
-$(nginx_listen_block "$domain")
+$(nginx_listen_block "$domain" "$name")
     server_name $names;
     root "$root";
     index index.php index.html index.htm;
@@ -491,7 +503,7 @@ render_nginx_proxy_vhost() {
   cat > "$conf" <<NGINX
 # OmniServ site: $name  ($domain)  php=$phpkey server=apache
 server {
-$(nginx_listen_block "$domain")
+$(nginx_listen_block "$domain" "$name")
     server_name $names;
     root "$root";   # served by Apache (:$APACHE_PORT); kept for tooling/metadata
 
@@ -518,7 +530,7 @@ render_nginx_proxy_site() {
   cat > "$conf" <<NGINX
 # OmniServ site: $name  ($domain)  php=- server=proxy
 server {
-$(nginx_listen_block "$domain")
+$(nginx_listen_block "$domain" "$name")
     server_name $names;
     access_log off;
     error_log  $BH_HOME/logs/$name-error.log;
@@ -593,7 +605,7 @@ NG
   cat > "$conf" <<NGINX
 # OmniServ site: $name  ($domain)  php=- server=$srvlabel
 server {
-$(nginx_listen_block "$domain")
+$(nginx_listen_block "$domain" "$name")
     server_name $names;
     access_log off;
     error_log  $BH_HOME/logs/$name-error.log;
@@ -1141,9 +1153,10 @@ cmd_site() {
     php) site_set_php "$@" ;;
     server) site_set_server "$@" ;;
     root) site_set_root "$@" ;;
+    force-https) site_force_https "${1:-}" "${2:-}" ;;
     enable)  site_toggle "${1:-}" on ;;
     disable) site_toggle "${1:-}" off ;;
-    *) die "usage: omniserv site {add|rm|subdomain|list|php|server|root|enable|disable}" ;;
+    *) die "usage: omniserv site {add|rm|subdomain|list|php|server|root|force-https|enable|disable}" ;;
   esac
 }
 
@@ -1319,6 +1332,45 @@ site_set_root() {
 # server type recorded in the vhost comment (default nginx for older vhosts)
 vhost_server(){ local s; s="$(sed -n 's/.*server=\([^ ]*\).*/\1/p' "$1" | head -1)"; echo "${s:-nginx}"; }
 
+# ── per-site sidecar config ($BH_HOME/config/sites/<name>.json) ──────────────
+# Read one field from a site sidecar (one "key": "value" per line), with fallback.
+site_json_get(){ # name key default
+  local f="$BH_HOME/config/sites/$1.json" k="$2" fb="${3:-}" v
+  [ -f "$f" ] || { echo "$fb"; return; }
+  v="$(sed -n "s/.*\"$k\"[[:space:]]*:[[:space:]]*\"\{0,1\}\([^\",}]*\)\"\{0,1\}.*/\1/p" "$f" | head -1)"
+  [ -n "$v" ] && echo "$v" || echo "$fb"
+}
+
+# Write one key into a site sidecar (creates the file; force_https is the only key).
+site_json_set(){ # name key value
+  local name="$1" k="$2" v="$3"
+  local f="$BH_HOME/config/sites/$name.json"
+  mkdir -p "$BH_HOME/config/sites"
+  local force_https off
+  force_https="$(site_json_get "$name" force_https false)"
+  [ "$k" = force_https ] && force_https="$v"
+  cat > "$f" <<JSON
+{
+  "force_https": $force_https
+}
+JSON
+}
+
+# Toggle force-https redirect for a site: write sidecar + reload nginx.
+site_force_https(){
+  local name="$1" mode="$2"
+  [ -n "$name" ] || die "usage: omniserv site force-https <name> <on|off>"
+  valid_site_name "$name"
+  local conf="$BH_HOME/nginx/sites/$name.conf"
+  [ -f "$conf" ] || die "no site '$name'"
+  case "$mode" in on|off) ;; *) die "force-https must be on|off" ;; esac
+  # store JSON boolean true/false in the sidecar so site_force_https_on / cmd_api read it back
+  local fhval; [ "$mode" = on ] && fhval=true || fhval=false
+  site_json_set "$name" force_https "$fhval"
+  ok "force-https $mode for $name"
+  maybe_reload_nginx
+}
+
 site_add() {
   local name="" root="" phpv="" server="" type="others"
   [ $# -ge 1 ] || die "usage: omniserv site add <name> [--php 8.4] [--root path] [--server nginx|apache] [--type wordpress|php|laravel|others]"
@@ -1381,6 +1433,7 @@ PHP
   render_fpm_pool "$phpkey" || true
   fpm_start "$phpkey" >/dev/null 2>&1 || true   # ensure the site's PHP pool is up (no 502)
   render_site_vhost "$name" "$domain" "$vhost_root" "$phpkey" "$server"
+  site_json_set "$name" force_https false   # initialize sidecar (HTTPS redirect off by default)
   # apache_start no-ops when httpd is already up, so the FIRST apache site worked but every
   # LATER one was never loaded (requests fell through to the first vhost). Reload when running.
   if [ "$server" = apache ]; then
@@ -2742,6 +2795,7 @@ cmd_api() {
     local tun=""; tunnel_running "$n" && tun="$(tunnel_url "$n")"
     local nx=""; [ "$srv" = node ] && nx="$(node_api_fields "$n")"
     [ "$srv" = python ] && nx="$(py_api_fields "$n")"
+    local fh="false"; site_force_https_on "$n" && fh="true"
     # Built-in web tools (phpMyAdmin / Adminer / Mailpit) live as vhosts too, but they aren't
     # user websites — the GUI hides them from the Sites tab + dashboard list (managed from
     # Services / dashboard web-tools instead).
@@ -2751,8 +2805,8 @@ cmd_api() {
       [ -n "$a" ] || continue
       if [ "$afirst" = 1 ]; then aliases="\"$(json_esc "$a")\""; afirst=0; else aliases="$aliases,\"$(json_esc "$a")\""; fi
     done < <(vhost_aliases "$f" "$dom")
-    local row; row="$(printf '{"name":"%s","domain":"%s","aliases":[%s],"php":"%s","root":"%s","secure":%s,"enabled":%s,"server":"%s","tunnel":"%s","tool":%s%s}' \
-      "$n" "$dom" "$aliases" "$php" "$(json_esc "$root")" "$sec" "$enabled" "$srv" "$(json_esc "$tun")" "$tool" "$nx")"
+    local row; row="$(printf '{"name":"%s","domain":"%s","aliases":[%s],"php":"%s","root":"%s","secure":%s,"enabled":%s,"server":"%s","tunnel":"%s","tool":%s,"force_https":%s%s}' \
+      "$n" "$dom" "$aliases" "$php" "$(json_esc "$root")" "$sec" "$enabled" "$srv" "$(json_esc "$tun")" "$tool" "$fh" "$nx")"
     if [ "$sfirst" = 1 ]; then sites="$row"; sfirst=0; else sites="$sites,$row"; fi
   done
 

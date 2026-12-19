@@ -616,6 +616,27 @@ class SiteConfigDialog(Adw.Window):
 
         card.append(btn_box)
         box.append(card)
+
+        # Force HTTPS redirect (only meaningful when HTTPS is provisioned).
+        if is_secure:
+            fh_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, css_classes=["card", "bh-config-card"])
+            fh_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10, margin_top=6, margin_bottom=6, margin_start=12, margin_end=12)
+            fh_row.append(Gtk.Label(label="Force HTTPS redirect", xalign=0, css_classes=["dim-label"]))
+            fh_desc = Gtk.Label(label="Automatically redirect http:// to https:// for this site.", xalign=0, wrap=True, css_classes=["dim-label", "caption"])
+            fh_desc.set_hexpand(True)
+            fh_switch = Gtk.Switch(valign=Gtk.Align.CENTER)
+            fh_switch.set_active(bool(site.get("force_https")))
+            fh_row.append(fh_desc)
+            fh_row.append(fh_switch)
+            fh_card.append(fh_row)
+
+            def on_fh_toggled(sw, _):
+                want = "on" if sw.get_active() else "off"
+                self.win.run_verb(["site", "force-https", site["name"], want], f"Force HTTPS {want} for {dom}…")
+                GLib.timeout_add(1500, lambda: (self._update_header(), self._show_panel("ssl"), False)[2])
+
+            fh_switch.connect("state-set", on_fh_toggled)
+            box.append(fh_card)
         return box
 
     def _build_php_panel(self) -> Gtk.Widget:

@@ -567,6 +567,7 @@ public sealed class Engine
             NginxConfig.RenderApacheFront(name, domain, vhostRoot, phpKey, Apache.Port, cfg);
         }
         else NginxConfig.RenderPhpVhost(name, domain, vhostRoot, phpKey, cfg);
+        WriteSiteSidecar(name, "force_https", "false");   // HTTPS redirect off by default
         Ok($"site vhost: {Path.Combine(Paths.NginxSites, name + ".conf")}  (server={server})");
 
         // Serve it first (so the site works immediately), then map the hostname.
@@ -759,6 +760,39 @@ public sealed class Engine
         if (Nginx.Running()) Nginx.Reload(cfg);
         Apache.Reload();
         Ok($"{name} now served by {server}");
+    }
+
+    /// <summary>Force HTTPS redirect on/off for a site (writes the per-site sidecar + reloads nginx).</summary>
+    public void SiteForceHttps(string name, bool enable)
+    {
+        NeedInit();
+        var conf = Path.Combine(Paths.NginxSites, $"{name}.conf");
+        if (!File.Exists(conf)) throw new BhException($"no such site: {name}");
+        WriteSiteSidecar(name, "force_https", enable ? "true" : "false");
+        if (Nginx.Running()) Nginx.Reload(Config.Load());
+        Ok($"force-https {(enable ? "on" : "off")} for {name}");
+    }
+
+    /// <summary>Write one key into a per-site sidecar <c>config\sites\<name>.json</c> (force_https only).</summary>
+    private static void WriteSiteSidecar(string name, string key, string value)
+    {
+        var dir = Path.Combine(Paths.Home, "config", "sites");
+        Directory.CreateDirectory(dir);
+        var f = Path.Combine(dir, $"{name}.json");
+        var current = "false";
+        if (File.Exists(f))
+        {
+            try
+            {
+                var m = System.Text.RegularExpressions.Regex.Match(
+                    File.ReadAllText(f), @"""force_https""\s*:\s*(true|false)",
+                    System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                if (m.Success) current = m.Groups[1].Value.ToLowerInvariant();
+            }
+            catch { current = "false"; }
+        }
+        if (key == "force_https") current = value.ToLowerInvariant();
+        File.WriteAllText(f, $"{{\n  \"force_https\": {current}\n}}\n");
     }
 
     /// <summary>Render a site's vhost(s) for the chosen backend + ensure its php-cgi is up.</summary>

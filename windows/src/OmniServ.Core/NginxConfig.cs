@@ -120,8 +120,10 @@ public static class NginxConfig
         File.WriteAllText(conf, sb.ToString());
     }
 
-    /// <summary>Emit the listen/ssl lines for a domain (HTTP always; HTTPS if a cert exists).</summary>
-    private static string ListenBlock(string domain, Config cfg)
+    /// <summary>Emit the listen/ssl lines for a domain (HTTP always; HTTPS if a cert exists).
+    /// When force-https is enabled for the site and HTTPS is provisioned, emit a scheme-based
+    /// 301 redirect so plain HTTP always reaches HTTPS.</summary>
+    private static string ListenBlock(string domain, string siteName, Config cfg)
     {
         var cert = Path.Combine(Paths.Certs, $"{domain}.pem");
         var key  = Path.Combine(Paths.Certs, $"{domain}-key.pem");
@@ -132,12 +134,31 @@ public static class NginxConfig
             sb.AppendLine($"    listen 127.0.0.1:{cfg.HttpsPort} ssl;");
             sb.AppendLine($"    ssl_certificate {Fwd(cert)};");
             sb.AppendLine($"    ssl_certificate_key {Fwd(key)};");
+            if (SiteForceHttps(siteName))
+                sb.AppendLine("    if ($scheme != \"https\") { return 301 https://$host$request_uri; }");
         }
         else
         {
             sb.AppendLine($"    # HTTPS not provisioned — run: omniserv secure {domain}");
         }
         return sb.ToString().TrimEnd('\r', '\n');
+    }
+
+    /// <summary>Reads force-https from the per-site sidecar <c>config\sites\<name>.json</c>.</summary>
+    private static bool SiteForceHttps(string siteName)
+    {
+        if (string.IsNullOrWhiteSpace(siteName)) return false;
+        var f = Path.Combine(Paths.Home, "config", "sites", $"{siteName}.json");
+        if (!File.Exists(f)) return false;
+        try
+        {
+            var txt = File.ReadAllText(f);
+            var m = System.Text.RegularExpressions.Regex.Match(
+                txt, @""force_https""\s*:\s*(true|false)",
+                System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+            return m.Success && m.Groups[1].Value.Equals("true", StringComparison.OrdinalIgnoreCase);
+        }
+        catch { return false; }
     }
 
     /// <summary>nginx serves PHP directly via php-cgi over TCP (render_nginx_php_vhost analog).</summary>
@@ -150,7 +171,7 @@ public static class NginxConfig
         var body = $$"""
         # OmniServ site: {{name}}  ({{domain}})  php={{phpKey}} server=nginx
         server {
-        {{ListenBlock(domain, cfg)}}
+        {{ListenBlock(domain, name, cfg)}}
             server_name {{ServerNames(domain, aliases)}};
             root "{{Fwd(root)}}";
             index index.php index.html index.htm;
@@ -185,7 +206,7 @@ public static class NginxConfig
         var body = $$"""
         # OmniServ site: {{name}}  ({{domain}})  php={{phpKey}} server=apache
         server {
-        {{ListenBlock(domain, cfg)}}
+        {{ListenBlock(domain, name, cfg)}}
             server_name {{ServerNames(domain, aliases)}};
             root "{{Fwd(root)}}";   # served by Apache (:{{apachePort}}); kept for tooling
 
@@ -215,7 +236,7 @@ public static class NginxConfig
         var body = $$"""
         # OmniServ site: {{name}}  ({{domain}})  php=- server=proxy -> 127.0.0.1:{{port}}
         server {
-        {{ListenBlock(domain, cfg)}}
+        {{ListenBlock(domain, name, cfg)}}
             server_name {{ServerNames(domain, aliases)}};
             access_log off;
             error_log  {{home}}/logs/{{name}}-error.log;
