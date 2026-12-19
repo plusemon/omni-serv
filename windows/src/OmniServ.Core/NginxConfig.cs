@@ -154,7 +154,7 @@ public static class NginxConfig
         {
             var txt = File.ReadAllText(f);
             var m = System.Text.RegularExpressions.Regex.Match(
-                txt, @""force_https""\s*:\s*(true|false)",
+                txt, @"""force_https""\s*:\s*(true|false)",
                 System.Text.RegularExpressions.RegexOptions.IgnoreCase);
             return m.Success && m.Groups[1].Value.Equals("true", StringComparison.OrdinalIgnoreCase);
         }
